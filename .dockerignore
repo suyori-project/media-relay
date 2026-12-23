@@ -1,0 +1,8 @@
+target
+.git
+.github
+tests
+README.md
+AGENTS.md
+*.swp
+.DS_Store
