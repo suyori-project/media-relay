@@ -1,0 +1,30 @@
+name: Media Relay CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  rust:
+    uses: suyori-project/.github/.github/workflows/reusable-rust.yml@main
+
+  hygiene:
+    uses: suyori-project/.github/.github/workflows/reusable-public-hygiene.yml@main
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release container image
+        run: docker build -t suyori-media-relay:test .
+      - name: Run container integration verification
+        env:
+          SUYORI_MEDIA_RELAY_TEST_IMAGE: suyori-media-relay:test
+        run: cargo test --locked --test container_e2e -- --ignored --nocapture
