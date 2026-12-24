@@ -18,7 +18,10 @@ use suyori_media_relay::ticket::TicketKind;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use common::{MockControlServer, MockUpstreamServer, expected_pattern, make_grant, sign_ticket};
+use common::{
+    MockControlServer, MockUpstreamServer, ProgressivePlan, expected_pattern, make_grant,
+    sign_ticket,
+};
 
 const TEST_SIGNING_KEY: &[u8] = b"suyori-media-relay-integration-signing-key-32b";
 const TEST_CONTROL_TOKEN: &str = "suyori-internal-control-bearer-secret";
@@ -948,6 +951,319 @@ async fn concurrency_limits_byte_caps_and_prometheus_metrics() {
             "missing metric `{expected_series}` in:\n{metrics_text}"
         );
     }
+
+    relay.shutdown().await;
+    upstream.shutdown().await;
+    control.shutdown().await;
+}
+
+#[tokio::test]
+async fn retryable_503_passthrough_sanitization_metrics_and_retry_delivery() {
+    let control =
+        MockControlServer::start(Some(TEST_CONTROL_TOKEN.into()), Duration::from_millis(500)).await;
+    let upstream = MockUpstreamServer::start(
+        8192,
+        Some(("x-upstream-secret".into(), "top-secret-origin-token".into())),
+    )
+    .await;
+
+    // 1. Standard worker progressive wait: 503 + Retry-After: 1, then 206 on retry.
+    upstream.set_progressive_plan(
+        "range-wait",
+        ProgressivePlan {
+            remaining_503: 1,
+            retry_after: Some("1".into()),
+            virtual_size: 8192,
+            content_type: "video/mp4",
+            error_body_min_len: 0,
+        },
+    );
+    // 2. Oversized Retry-After + oversized error body exceeding max_response_bytes -> clamped to 30, empty body, then 200 OK.
+    upstream.set_progressive_plan(
+        "huge-ra",
+        ProgressivePlan {
+            remaining_503: 1,
+            retry_after: Some("999".into()),
+            virtual_size: 2048,
+            content_type: "text/vtt",
+            error_body_min_len: 8192,
+        },
+    );
+    // 3. Malicious Retry-After -> sanitized to 1.
+    upstream.set_progressive_plan(
+        "bad-ra",
+        ProgressivePlan {
+            remaining_503: 1,
+            retry_after: Some("evil; injected=1".into()),
+            virtual_size: 1024,
+            content_type: "text/vtt",
+            error_body_min_len: 0,
+        },
+    );
+    // 4. Zero Retry-After -> sanitized to 1.
+    upstream.set_progressive_plan(
+        "zero-ra",
+        ProgressivePlan {
+            remaining_503: 1,
+            retry_after: Some("0".into()),
+            virtual_size: 1024,
+            content_type: "text/vtt",
+            error_body_min_len: 0,
+        },
+    );
+    // 5. Missing Retry-After -> defaults to 1 (tested via HEAD).
+    upstream.set_progressive_plan(
+        "missing-ra",
+        ProgressivePlan {
+            remaining_503: 1,
+            retry_after: None,
+            virtual_size: 1024,
+            content_type: "video/mp4",
+            error_body_min_len: 0,
+        },
+    );
+
+    control.insert_grant(make_grant(
+        "g-prog-range",
+        "s-prog",
+        RelayGrantKind::RELAY_GRANT_KIND_STREAM,
+        1,
+        upstream.url("/progressive/range-wait"),
+        300,
+        true,
+        loopback_policy(),
+        RelayGrantLimits {
+            max_concurrent_streams: 1,
+            ..Default::default()
+        },
+    ));
+    control.insert_grant(make_grant(
+        "g-prog-huge",
+        "s-prog",
+        RelayGrantKind::RELAY_GRANT_KIND_ASSET,
+        1,
+        upstream.url("/progressive/huge-ra"),
+        300,
+        false,
+        loopback_policy(),
+        RelayGrantLimits {
+            max_concurrent_streams: 1,
+            max_response_bytes: Some(4096),
+            ..Default::default()
+        },
+    ));
+    for (gid, path) in [
+        ("g-prog-bad", "/progressive/bad-ra"),
+        ("g-prog-zero", "/progressive/zero-ra"),
+        ("g-prog-missing", "/progressive/missing-ra"),
+    ] {
+        control.insert_grant(make_grant(
+            gid,
+            "s-prog",
+            RelayGrantKind::RELAY_GRANT_KIND_STREAM,
+            1,
+            upstream.url(path),
+            300,
+            false,
+            loopback_policy(),
+            RelayGrantLimits::default(),
+        ));
+    }
+    // Fatal upstream 403 (non-renewable) to confirm fatal error metric separation.
+    control.insert_grant(make_grant(
+        "g-prog-fatal",
+        "s-prog",
+        RelayGrantKind::RELAY_GRANT_KIND_STREAM,
+        1,
+        upstream.url("/expired/1"),
+        300,
+        false,
+        loopback_policy(),
+        RelayGrantLimits::default(),
+    ));
+
+    let relay = RunningRelay::start(control.base_url(), default_test_config("relay-503")).await;
+    relay.wait_ready().await;
+    let client = reqwest::Client::new();
+
+    // Helper assertions for sanitized 503 responses.
+    let assert_sanitized_503 = |resp: &reqwest::Response, expected_ra: &str| {
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()["retry-after"], expected_ra);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(resp.headers()["referrer-policy"], "no-referrer");
+        assert_eq!(
+            resp.headers()["access-control-expose-headers"],
+            "Retry-After"
+        );
+        for stripped in [
+            "set-cookie",
+            "server",
+            "www-authenticate",
+            "location",
+            "x-upstream-internal",
+            "content-type",
+        ] {
+            assert!(
+                resp.headers().get(stripped).is_none(),
+                "upstream header `{stripped}` leaked on 503"
+            );
+        }
+    };
+
+    // 1. Range request gets 503 + Retry-After: 1 with empty body, then retries into 206.
+    let t_range = sign_ticket(
+        TEST_SIGNING_KEY,
+        "g-prog-range",
+        "s-prog",
+        TicketKind::Stream,
+        300,
+    );
+    let wait_resp = client
+        .get(relay.url(&format!("/media/streams/{t_range}")))
+        .header("Range", "bytes=0-1023")
+        .send()
+        .await
+        .expect("progressive 503");
+    assert_sanitized_503(&wait_resp, "1");
+    assert!(wait_resp.bytes().await.expect("empty body").is_empty());
+    // Concurrency permit was released immediately and no renewal RPC fired.
+    assert_eq!(relay.relay.store().active_stream_count(), 0);
+    assert_eq!(control.renew_calls.load(Ordering::Acquire), 0);
+
+    let ok_206 = client
+        .get(relay.url(&format!("/media/streams/{t_range}")))
+        .header("Range", "bytes=0-1023")
+        .send()
+        .await
+        .expect("retry 206");
+    assert_eq!(ok_206.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(ok_206.headers()["content-range"], "bytes 0-1023/8192");
+    assert_eq!(
+        ok_206.bytes().await.expect("206 bytes").as_ref(),
+        expected_pattern(0, 1024)
+    );
+    // Grant served from cache on retry (1 resolve call total for this grant).
+    assert_eq!(control.resolve_calls.load(Ordering::Acquire), 1);
+    assert_eq!(control.renew_calls.load(Ordering::Acquire), 0);
+
+    // 2. Oversized Retry-After + body > max_response_bytes clamps to 30, returns empty body, then 200 OK.
+    let t_huge = sign_ticket(
+        TEST_SIGNING_KEY,
+        "g-prog-huge",
+        "s-prog",
+        TicketKind::Asset,
+        300,
+    );
+    let huge_wait = client
+        .get(relay.url(&format!("/media/assets/{t_huge}")))
+        .send()
+        .await
+        .expect("huge ra 503");
+    assert_sanitized_503(&huge_wait, "30");
+    assert!(huge_wait.bytes().await.expect("empty huge body").is_empty());
+
+    let ok_200 = client
+        .get(relay.url(&format!("/media/assets/{t_huge}")))
+        .send()
+        .await
+        .expect("retry 200");
+    assert_eq!(ok_200.status(), StatusCode::OK);
+    assert_eq!(
+        ok_200.bytes().await.expect("200 bytes").as_ref(),
+        expected_pattern(0, 2048)
+    );
+
+    // 3, 4, 5. Malicious, zero, and missing Retry-After sanitize to "1" with empty body (including HEAD).
+    for (gid, is_head) in [
+        ("g-prog-bad", false),
+        ("g-prog-zero", false),
+        ("g-prog-missing", true),
+    ] {
+        let ticket = sign_ticket(TEST_SIGNING_KEY, gid, "s-prog", TicketKind::Stream, 300);
+        let url = relay.url(&format!("/media/streams/{ticket}"));
+        let req = if is_head {
+            client.head(url)
+        } else {
+            client.get(url)
+        };
+        let resp = req.send().await.expect("sanitized 503");
+        assert_sanitized_503(&resp, "1");
+        assert!(resp.bytes().await.expect("empty body").is_empty());
+    }
+
+    // Check Prometheus metrics BEFORE any fatal upstream error: 5 retryable 503s, zero upstream_errors!
+    let metrics_before_fatal = client
+        .get(relay.url("/metrics"))
+        .send()
+        .await
+        .expect("metrics before fatal")
+        .text()
+        .await
+        .expect("metrics text");
+    assert!(
+        metrics_before_fatal
+            .contains("suyori_media_relay_upstream_retryable_responses_total{status=\"503\"} 5"),
+        "expected 5 retryable 503 responses in:\n{metrics_before_fatal}"
+    );
+    assert!(
+        metrics_before_fatal
+            .contains("suyori_media_relay_requests_total{kind=\"stream\",outcome=\"Retryable\"} 4"),
+        "expected 4 stream retryable outcomes in:\n{metrics_before_fatal}"
+    );
+    assert!(
+        metrics_before_fatal
+            .contains("suyori_media_relay_requests_total{kind=\"asset\",outcome=\"Retryable\"} 1"),
+        "expected 1 asset retryable outcome in:\n{metrics_before_fatal}"
+    );
+    assert!(
+        !metrics_before_fatal.contains("suyori_media_relay_upstream_errors_total{"),
+        "503 waits must not increment upstream_errors_total:\n{metrics_before_fatal}"
+    );
+    assert!(
+        !metrics_before_fatal.contains("outcome=\"Error\""),
+        "503 waits must not increment requests outcome=Error:\n{metrics_before_fatal}"
+    );
+
+    // Fatal upstream 403 increments upstream_errors_total{reason="status"} and outcome="Error", NOT retryable!
+    let t_fatal = sign_ticket(
+        TEST_SIGNING_KEY,
+        "g-prog-fatal",
+        "s-prog",
+        TicketKind::Stream,
+        300,
+    );
+    let fatal_resp = client
+        .get(relay.url(&format!("/media/streams/{t_fatal}")))
+        .send()
+        .await
+        .expect("fatal 502");
+    assert_eq!(fatal_resp.status(), StatusCode::BAD_GATEWAY);
+
+    let metrics_after_fatal = client
+        .get(relay.url("/metrics"))
+        .send()
+        .await
+        .expect("metrics after fatal")
+        .text()
+        .await
+        .expect("metrics text");
+    assert!(
+        metrics_after_fatal
+            .contains("suyori_media_relay_upstream_retryable_responses_total{status=\"503\"} 5"),
+        "fatal 502 must not increment retryable 503 counter:\n{metrics_after_fatal}"
+    );
+    assert!(
+        metrics_after_fatal
+            .contains("suyori_media_relay_upstream_errors_total{reason=\"status\"} 1"),
+        "fatal 502 must increment upstream_errors_total{{reason=\"status\"}}:\n{metrics_after_fatal}"
+    );
+    assert!(
+        metrics_after_fatal
+            .contains("suyori_media_relay_requests_total{kind=\"stream\",outcome=\"Error\"} 1"),
+        "fatal 502 must increment requests outcome=Error:\n{metrics_after_fatal}"
+    );
 
     relay.shutdown().await;
     upstream.shutdown().await;

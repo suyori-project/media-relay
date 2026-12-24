@@ -22,7 +22,10 @@ use suyori_contracts::suyori::relay::v1::{
 use suyori_media_relay::ticket::TicketKind;
 use uuid::Uuid;
 
-use common::{MockControlServer, MockUpstreamServer, expected_pattern, make_grant, sign_ticket};
+use common::{
+    MockControlServer, MockUpstreamServer, ProgressivePlan, expected_pattern, make_grant,
+    sign_ticket,
+};
 
 const TEST_SIGNING_KEY: &[u8] = b"suyori-container-e2e-signing-key-32-bytes!";
 const TEST_CONTROL_TOKEN: &str = "suyori-container-e2e-control-bearer-secret";
@@ -280,6 +283,48 @@ async fn multi_container_relay_end_to_end_verification() {
         loopback_policy(),
         RelayGrantLimits::default(),
     ));
+    upstream.set_progressive_plan(
+        "c-wait-range",
+        ProgressivePlan {
+            remaining_503: 1,
+            retry_after: Some("1".into()),
+            virtual_size: 8192,
+            content_type: "video/mp4",
+            error_body_min_len: 0,
+        },
+    );
+    upstream.set_progressive_plan(
+        "c-wait-bad-ra",
+        ProgressivePlan {
+            remaining_503: 1,
+            retry_after: Some("evil;x".into()),
+            virtual_size: 2048,
+            content_type: "text/vtt",
+            error_body_min_len: 0,
+        },
+    );
+    control.insert_grant(make_grant(
+        "c-prog-range",
+        "c-sess-prog",
+        RelayGrantKind::RELAY_GRANT_KIND_STREAM,
+        1,
+        upstream.url("/progressive/c-wait-range"),
+        300,
+        true,
+        loopback_policy(),
+        RelayGrantLimits::default(),
+    ));
+    control.insert_grant(make_grant(
+        "c-prog-asset",
+        "c-sess-prog",
+        RelayGrantKind::RELAY_GRANT_KIND_ASSET,
+        1,
+        upstream.url("/progressive/c-wait-bad-ra"),
+        300,
+        false,
+        loopback_policy(),
+        RelayGrantLimits::default(),
+    ));
 
     let replica_1 = ContainerGuard::start(
         &runtime,
@@ -459,7 +504,84 @@ async fn multi_container_relay_end_to_end_verification() {
     );
     assert_eq!(control.renew_calls.load(Ordering::Acquire), 1);
 
-    // (5) Check container logs and /metrics never leak raw tickets, keys, or upstream secrets.
+    // (5) Retryable progressive 503 + Retry-After passthrough, sanitization, and retry delivery.
+    let t_prog = sign_ticket(
+        TEST_SIGNING_KEY,
+        "c-prog-range",
+        "c-sess-prog",
+        TicketKind::Stream,
+        300,
+    );
+    let wait_range = client
+        .get(replica_1.url(&format!("/media/streams/{t_prog}")))
+        .header("Range", "bytes=0-511")
+        .send()
+        .await
+        .expect("progressive 503");
+    assert_eq!(wait_range.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(wait_range.headers()["retry-after"], "1");
+    assert_eq!(wait_range.headers()["cache-control"], "no-store");
+    assert_eq!(
+        wait_range.headers()["access-control-expose-headers"],
+        "Retry-After"
+    );
+    for stripped in [
+        "set-cookie",
+        "server",
+        "www-authenticate",
+        "location",
+        "x-upstream-internal",
+        "content-type",
+    ] {
+        assert!(
+            wait_range.headers().get(stripped).is_none(),
+            "upstream header `{stripped}` leaked on container 503"
+        );
+    }
+    assert!(wait_range.bytes().await.expect("empty 503 body").is_empty());
+
+    let retry_206 = client
+        .get(replica_1.url(&format!("/media/streams/{t_prog}")))
+        .header("Range", "bytes=0-511")
+        .send()
+        .await
+        .expect("retry 206");
+    assert_eq!(retry_206.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(retry_206.headers()["content-range"], "bytes 0-511/8192");
+    assert_eq!(
+        retry_206.bytes().await.expect("retry bytes").as_ref(),
+        expected_pattern(0, 512)
+    );
+
+    let t_prog_asset = sign_ticket(
+        TEST_SIGNING_KEY,
+        "c-prog-asset",
+        "c-sess-prog",
+        TicketKind::Asset,
+        300,
+    );
+    let bad_ra_503 = client
+        .get(replica_1.url(&format!("/media/assets/{t_prog_asset}")))
+        .send()
+        .await
+        .expect("bad retry-after 503");
+    assert_eq!(bad_ra_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(bad_ra_503.headers()["retry-after"], "1");
+    assert_eq!(bad_ra_503.headers()["cache-control"], "no-store");
+    assert!(bad_ra_503.bytes().await.expect("empty 503 body").is_empty());
+
+    let retry_200 = client
+        .get(replica_1.url(&format!("/media/assets/{t_prog_asset}")))
+        .send()
+        .await
+        .expect("retry 200");
+    assert_eq!(retry_200.status(), StatusCode::OK);
+    assert_eq!(
+        retry_200.bytes().await.expect("retry 200 bytes").as_ref(),
+        expected_pattern(0, 2048)
+    );
+
+    // (6) Check container logs and /metrics never leak raw tickets, keys, or upstream secrets.
     let metrics_1 = client
         .get(replica_1.url("/metrics"))
         .send()
@@ -470,6 +592,25 @@ async fn multi_container_relay_end_to_end_verification() {
         .expect("metrics text");
     assert!(metrics_1.contains("suyori_media_relay_bytes_relayed_total"));
     assert!(metrics_1.contains("suyori_media_relay_grant_cache_hits_total"));
+    assert!(
+        metrics_1
+            .contains("suyori_media_relay_upstream_retryable_responses_total{status=\"503\"} 2"),
+        "expected container retryable 503 metric in:\n{metrics_1}"
+    );
+    assert!(
+        metrics_1
+            .contains("suyori_media_relay_requests_total{kind=\"stream\",outcome=\"Retryable\"} 1"),
+        "expected stream Retryable outcome in:\n{metrics_1}"
+    );
+    assert!(
+        metrics_1
+            .contains("suyori_media_relay_requests_total{kind=\"asset\",outcome=\"Retryable\"} 1"),
+        "expected asset Retryable outcome in:\n{metrics_1}"
+    );
+    assert!(
+        !metrics_1.contains("suyori_media_relay_upstream_errors_total{"),
+        "503 waits must not increment upstream_errors_total in:\n{metrics_1}"
+    );
 
     for r in [&replica_1, &replica_2] {
         let logs = r.logs();
@@ -484,6 +625,14 @@ async fn multi_container_relay_end_to_end_verification() {
         assert!(
             !logs.contains("top-secret-origin-token"),
             "upstream secret leaked to container logs!"
+        );
+        assert!(
+            !logs.contains("private-progressive-token"),
+            "upstream 503 body leaked to container logs!"
+        );
+        assert!(
+            !logs.contains("secret-origin.invalid"),
+            "upstream 503 URL leaked to container logs!"
         );
         assert!(
             !logs.contains(TEST_CONTROL_TOKEN),

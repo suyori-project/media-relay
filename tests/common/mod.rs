@@ -16,7 +16,7 @@ use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{
     ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ETAG,
-    LOCATION, RANGE, SERVER, SET_COOKIE, WWW_AUTHENTICATE,
+    LOCATION, RANGE, RETRY_AFTER, SERVER, SET_COOKIE, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -444,6 +444,16 @@ pub struct MockUpstreamServer {
     task: tokio::task::JoinHandle<()>,
 }
 
+/// Configurable sequence for a stateful `/progressive/{id}` upstream endpoint.
+#[derive(Clone, Debug)]
+pub struct ProgressivePlan {
+    pub remaining_503: usize,
+    pub retry_after: Option<String>,
+    pub virtual_size: u64,
+    pub content_type: &'static str,
+    pub error_body_min_len: usize,
+}
+
 pub struct UpstreamState {
     pub virtual_size: u64,
     pub required_secret_header: Option<(String, String)>,
@@ -453,6 +463,7 @@ pub struct UpstreamState {
     pub slow_streams_started: AtomicUsize,
     pub slow_streams_dropped: AtomicUsize,
     pub cross_host_redirect_target: Mutex<Option<String>>,
+    pub progressive_plans: Mutex<HashMap<String, ProgressivePlan>>,
 }
 
 impl MockUpstreamServer {
@@ -469,12 +480,17 @@ impl MockUpstreamServer {
             slow_streams_started: AtomicUsize::new(0),
             slow_streams_dropped: AtomicUsize::new(0),
             cross_host_redirect_target: Mutex::new(None),
+            progressive_plans: Mutex::new(HashMap::new()),
         });
 
         let app = Router::new()
             .route("/media/{id}", get(serve_media).head(serve_media))
             .route("/generic/{id}", get(serve_generic_ct))
             .route("/expired/{id}", get(serve_expired).head(serve_expired))
+            .route(
+                "/progressive/{id}",
+                get(serve_progressive).head(serve_progressive),
+            )
             .route("/slow/{id}", get(serve_slow))
             .route("/redirect-same/{id}", get(serve_redirect_same))
             .route("/redirect-cross/{id}", get(serve_redirect_cross))
@@ -510,6 +526,14 @@ impl MockUpstreamServer {
 
     pub fn set_cross_host_redirect_target(&self, url: String) {
         *self.state.cross_host_redirect_target.lock().expect("lock") = Some(url);
+    }
+
+    pub fn set_progressive_plan(&self, id: &str, plan: ProgressivePlan) {
+        self.state
+            .progressive_plans
+            .lock()
+            .expect("lock")
+            .insert(id.to_owned(), plan);
     }
 
     pub async fn shutdown(self) {
@@ -654,6 +678,62 @@ async fn serve_expired(
             "upstream rejected https://secret-origin.invalid/private-token-xyz",
         ))
         .expect("403 response")
+}
+
+async fn serve_progressive(
+    State(state): State<Arc<UpstreamState>>,
+    Path(id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if !inspect_incoming_headers(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "missing upstream secret").into_response();
+    }
+    let next_action = {
+        let mut plans = state.progressive_plans.lock().expect("lock");
+        let Some(plan) = plans.get_mut(&id) else {
+            return (StatusCode::NOT_FOUND, "unknown progressive plan").into_response();
+        };
+        if plan.remaining_503 > 0 {
+            plan.remaining_503 -= 1;
+            Err((plan.retry_after.clone(), plan.error_body_min_len))
+        } else {
+            Ok((plan.virtual_size, plan.content_type))
+        }
+    };
+    match next_action {
+        Ok((virtual_size, content_type)) => {
+            serve_virtual_bytes(virtual_size, method, &headers, content_type)
+        }
+        Err((retry_after, min_len)) => {
+            let mut body = String::from(
+                "upstream progressive wait https://secret-origin.invalid/private-progressive-token",
+            );
+            if body.len() < min_len {
+                body.push_str(&"x".repeat(min_len - body.len()));
+            }
+            let mut builder = Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(CONTENT_TYPE, "text/plain")
+                .header(CONTENT_LENGTH, body.len().to_string())
+                .header(SET_COOKIE, "upstream_503_cookie=leak")
+                .header(SERVER, "secret-transform-worker")
+                .header(WWW_AUTHENTICATE, "Bearer realm=\"secret-upstream\"")
+                .header(LOCATION, "https://secret-origin.invalid/internal")
+                .header(
+                    HeaderName::from_static("x-upstream-internal"),
+                    "secret-worker-pod",
+                );
+            if let Some(ra) = retry_after {
+                builder = builder.header(RETRY_AFTER, ra);
+            }
+            if method == Method::HEAD {
+                builder.body(Body::empty()).expect("503 head response")
+            } else {
+                builder.body(Body::from(body)).expect("503 body response")
+            }
+        }
+    }
 }
 
 struct SlowStreamDropGuard {

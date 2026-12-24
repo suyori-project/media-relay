@@ -24,7 +24,10 @@ use crate::revocation::RevocationState;
 use crate::ticket::{TicketClaims, TicketKind, TicketSigner};
 
 use body::RelayBodyStream;
-use headers::{cors_preflight_response, match_cors_origin, populate_response_headers};
+use headers::{
+    build_retryable_503_response, cors_preflight_response, match_cors_origin,
+    populate_response_headers,
+};
 use upstream::{FetchOutcome, fetch_upstream_with_redirects, record_policy_error};
 
 /// Shared runtime dependencies used to execute `/media/` streaming requests.
@@ -170,6 +173,19 @@ pub async fn handle_media_request(
         ctx.metrics
             .record_request(kind_label, RequestOutcome::Error);
         return Err(RelayHttpError::BadGateway);
+    }
+
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        let response = build_retryable_503_response(
+            upstream_response.headers(),
+            matched_cors_origin.as_deref(),
+        );
+        drop(upstream_response);
+        drop(permit);
+        ctx.metrics.record_upstream_retryable("503");
+        ctx.metrics
+            .record_request(kind_label, RequestOutcome::Retryable);
+        return Ok(response);
     }
 
     if let Some(max_bytes) = grant.limits.max_response_bytes
@@ -402,6 +418,7 @@ fn is_relayable_status(status: StatusCode) -> bool {
             | StatusCode::NOT_MODIFIED
             | StatusCode::PRECONDITION_FAILED
             | StatusCode::RANGE_NOT_SATISFIABLE
+            | StatusCode::SERVICE_UNAVAILABLE
     )
 }
 
