@@ -196,17 +196,23 @@ pub fn build_tls_client_config() -> Result<Arc<RustlsClientConfig>, String> {
 pub struct UpstreamClients {
     public_only: reqwest::Client,
     allow_private: reqwest::Client,
+    read_timeout: Duration,
 }
 
 impl UpstreamClients {
     /// Construct pooled upstream clients with manual redirects and DNS-level SSRF enforcement.
+    ///
+    /// `read_timeout` is enforced per idle body chunk in `RelayBodyStream` rather than via
+    /// `reqwest::ClientBuilder::read_timeout`, which would otherwise silently cap per-grant
+    /// `upstream_timeout_ms` while waiting for response headers.
     pub fn try_new(read_timeout: Duration) -> Result<Self, String> {
         let tls = build_tls_client_config()?;
-        let public_only = build_single_client(&tls, read_timeout, false)?;
-        let allow_private = build_single_client(&tls, read_timeout, true)?;
+        let public_only = build_single_client(&tls, false)?;
+        let allow_private = build_single_client(&tls, true)?;
         Ok(Self {
             public_only,
             allow_private,
+            read_timeout,
         })
     }
 
@@ -218,11 +224,15 @@ impl UpstreamClients {
             &self.public_only
         }
     }
+
+    /// Idle read timeout enforced while streaming upstream body chunks.
+    pub const fn read_timeout(&self) -> Duration {
+        self.read_timeout
+    }
 }
 
 fn build_single_client(
     tls: &Arc<RustlsClientConfig>,
-    read_timeout: Duration,
     allow_private: bool,
 ) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
@@ -230,7 +240,6 @@ fn build_single_client(
         .dns_resolver(Arc::new(ValidatedDnsResolver::new(allow_private)))
         .no_proxy()
         .redirect(RedirectPolicy::none())
-        .read_timeout(read_timeout)
         .pool_idle_timeout(Duration::from_secs(60))
         .tcp_nodelay(true)
         .build()

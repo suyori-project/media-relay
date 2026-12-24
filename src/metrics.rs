@@ -14,7 +14,7 @@ use prometheus_client::registry::Registry;
 pub struct RequestLabels {
     /// Endpoint kind (`stream` or `asset`).
     pub kind: &'static str,
-    /// Outcome class (`ok`, `rejected`, `revoked`, `error`).
+    /// Outcome class (`Ok`, `Rejected`, `Revoked`, `Retryable`, `Error`).
     pub outcome: RequestOutcome,
 }
 
@@ -27,6 +27,8 @@ pub enum RequestOutcome {
     Rejected,
     /// Rejected or aborted due to session/grant revocation or expiry.
     Revoked,
+    /// Upstream returned a retryable wait status (such as `503 Service Unavailable`).
+    Retryable,
     /// Failed due to upstream error, policy block, or unavailable control plane.
     Error,
 }
@@ -50,6 +52,13 @@ pub struct RevocationLabels {
 pub struct UpstreamErrorLabels {
     /// Sanitized failure reason (`timeout`, `status`, `connect`, `policy`, `redirect`, `body`).
     pub reason: &'static str,
+}
+
+/// Labels identifying a retryable upstream wait status.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct UpstreamRetryableLabels {
+    /// HTTP status code (such as `"503"`).
+    pub status: &'static str,
 }
 
 /// Prometheus / OpenMetrics registry for media-relay operational metrics.
@@ -82,6 +91,8 @@ pub struct MetricsRegistry {
     pub concurrency_rejections: Counter,
     /// Upstream fetch and streaming failures by sanitized reason.
     pub upstream_errors: Family<UpstreamErrorLabels, Counter>,
+    /// Retryable upstream wait responses (such as `503`) relayed to clients.
+    pub upstream_retryable_responses: Family<UpstreamRetryableLabels, Counter>,
     /// Requests blocked by destination/redirect/TLS policy.
     pub policy_blocks: Counter,
 }
@@ -103,6 +114,7 @@ impl MetricsRegistry {
         let revocation_reconnects = Counter::default();
         let concurrency_rejections = Counter::default();
         let upstream_errors = Family::<UpstreamErrorLabels, Counter>::default();
+        let upstream_retryable_responses = Family::<UpstreamRetryableLabels, Counter>::default();
         let policy_blocks = Counter::default();
 
         registry.register(
@@ -171,6 +183,11 @@ impl MetricsRegistry {
             upstream_errors.clone(),
         );
         registry.register(
+            "suyori_media_relay_upstream_retryable_responses",
+            "Retryable upstream wait responses relayed without treating them as fatal errors",
+            upstream_retryable_responses.clone(),
+        );
+        registry.register(
             "suyori_media_relay_policy_blocks",
             "Upstream requests or redirects blocked by destination network policy",
             policy_blocks.clone(),
@@ -191,6 +208,7 @@ impl MetricsRegistry {
             revocation_reconnects,
             concurrency_rejections,
             upstream_errors,
+            upstream_retryable_responses,
             policy_blocks,
         }
     }
@@ -220,6 +238,13 @@ impl MetricsRegistry {
     pub fn record_upstream_error(&self, reason: &'static str) {
         self.upstream_errors
             .get_or_create(&UpstreamErrorLabels { reason })
+            .inc();
+    }
+
+    /// Record a retryable upstream wait response (such as `"503"`).
+    pub fn record_upstream_retryable(&self, status: &'static str) {
+        self.upstream_retryable_responses
+            .get_or_create(&UpstreamRetryableLabels { status })
             .inc();
     }
 
