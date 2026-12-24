@@ -229,6 +229,7 @@ pub async fn handle_media_request(
             ctx.metrics.clone(),
             grant.limits.max_response_bytes,
             rate_limit,
+            ctx.upstream.read_timeout(),
         );
         builder
             .body(Body::from_stream(body_stream))

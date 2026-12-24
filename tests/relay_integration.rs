@@ -1269,3 +1269,160 @@ async fn retryable_503_passthrough_sanitization_metrics_and_retry_delivery() {
     upstream.shutdown().await;
     control.shutdown().await;
 }
+
+#[tokio::test]
+async fn grant_upstream_timeout_exceeds_read_timeout_and_stalled_body_times_out() {
+    let control =
+        MockControlServer::start(Some(TEST_CONTROL_TOKEN.into()), Duration::from_millis(500)).await;
+    let upstream = MockUpstreamServer::start(
+        4096,
+        Some(("x-upstream-secret".into(), "top-secret-origin-token".into())),
+    )
+    .await;
+
+    // Header delay (700ms) exceeds upstream_read_timeout (350ms) but fits grant timeout (2000ms).
+    upstream.set_delayed_header_duration("ok", Duration::from_millis(700));
+    // Header delay (900ms) exceeds grant timeout (500ms).
+    upstream.set_delayed_header_duration("slow", Duration::from_millis(900));
+
+    control.insert_grant(make_grant(
+        "g-delayed-ok",
+        "s-timeout",
+        RelayGrantKind::RELAY_GRANT_KIND_STREAM,
+        1,
+        upstream.url("/delayed-headers/ok"),
+        300,
+        false,
+        RelayDestinationPolicy {
+            allow_private_networks: true,
+            upstream_timeout_ms: 2000,
+            ..Default::default()
+        },
+        RelayGrantLimits::default(),
+    ));
+    control.insert_grant(make_grant(
+        "g-delayed-slow",
+        "s-timeout",
+        RelayGrantKind::RELAY_GRANT_KIND_STREAM,
+        1,
+        upstream.url("/delayed-headers/slow"),
+        300,
+        false,
+        RelayDestinationPolicy {
+            allow_private_networks: true,
+            upstream_timeout_ms: 500,
+            ..Default::default()
+        },
+        RelayGrantLimits::default(),
+    ));
+    control.insert_grant(make_grant(
+        "g-stalled-body",
+        "s-timeout",
+        RelayGrantKind::RELAY_GRANT_KIND_STREAM,
+        1,
+        upstream.url("/stalled-body/1"),
+        300,
+        false,
+        RelayDestinationPolicy {
+            allow_private_networks: true,
+            upstream_timeout_ms: 2000,
+            ..Default::default()
+        },
+        RelayGrantLimits::default(),
+    ));
+
+    let mut cfg = default_test_config("relay-timeout");
+    cfg.upstream_timeout = Duration::from_millis(350);
+    cfg.upstream_read_timeout = Duration::from_millis(350);
+    let relay = RunningRelay::start(control.base_url(), cfg).await;
+    relay.wait_ready().await;
+
+    let client = reqwest::Client::new();
+
+    // 1. Delayed headers > upstream_read_timeout succeed when inside per-grant upstream_timeout_ms.
+    let t_ok = sign_ticket(
+        TEST_SIGNING_KEY,
+        "g-delayed-ok",
+        "s-timeout",
+        TicketKind::Stream,
+        300,
+    );
+    let ok_resp = client
+        .get(relay.url(&format!("/media/streams/{t_ok}")))
+        .send()
+        .await
+        .expect("delayed headers ok");
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(
+        ok_resp.bytes().await.expect("delayed body").as_ref(),
+        expected_pattern(0, 1024)
+    );
+
+    // 2. Delayed headers > per-grant upstream_timeout_ms return 504 Gateway Timeout.
+    let t_slow = sign_ticket(
+        TEST_SIGNING_KEY,
+        "g-delayed-slow",
+        "s-timeout",
+        TicketKind::Stream,
+        300,
+    );
+    let slow_resp = client
+        .get(relay.url(&format!("/media/streams/{t_slow}")))
+        .send()
+        .await
+        .expect("delayed headers timeout");
+    assert_eq!(slow_resp.status(), StatusCode::GATEWAY_TIMEOUT);
+
+    // 3. Stalled body chunk aborts via upstream_read_timeout (350ms), not grant timeout (2000ms).
+    let t_stall = sign_ticket(
+        TEST_SIGNING_KEY,
+        "g-stalled-body",
+        "s-timeout",
+        TicketKind::Stream,
+        300,
+    );
+    let mut stalled = client
+        .get(relay.url(&format!("/media/streams/{t_stall}")))
+        .send()
+        .await
+        .expect("stalled start")
+        .bytes_stream();
+    let first = tokio::time::timeout(Duration::from_secs(1), stalled.next())
+        .await
+        .expect("first chunk wait")
+        .expect("first chunk item")
+        .expect("first chunk ok");
+    assert_eq!(first.as_ref(), expected_pattern(0, 1024));
+
+    let started_idle = tokio::time::Instant::now();
+    let next = tokio::time::timeout(Duration::from_millis(1200), stalled.next())
+        .await
+        .expect("stalled body did not time out promptly")
+        .expect("expected timeout error item");
+    assert!(next.is_err(), "expected stalled body error");
+    assert!(
+        started_idle.elapsed() >= Duration::from_millis(250),
+        "timed out too early: {:?}",
+        started_idle.elapsed()
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(relay.relay.store().active_stream_count(), 0);
+
+    let metrics = client
+        .get(relay.url("/metrics"))
+        .send()
+        .await
+        .expect("metrics")
+        .text()
+        .await
+        .expect("metrics text");
+    assert!(
+        metrics.contains("suyori_media_relay_upstream_errors_total{reason=\"timeout\"} 2"),
+        "expected 2 timeout errors in:\n{metrics}"
+    );
+
+    relay.shutdown().await;
+    upstream.shutdown().await;
+    control.shutdown().await;
+}

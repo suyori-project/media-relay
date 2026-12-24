@@ -464,6 +464,7 @@ pub struct UpstreamState {
     pub slow_streams_dropped: AtomicUsize,
     pub cross_host_redirect_target: Mutex<Option<String>>,
     pub progressive_plans: Mutex<HashMap<String, ProgressivePlan>>,
+    pub delayed_header_durations: Mutex<HashMap<String, Duration>>,
 }
 
 impl MockUpstreamServer {
@@ -481,6 +482,7 @@ impl MockUpstreamServer {
             slow_streams_dropped: AtomicUsize::new(0),
             cross_host_redirect_target: Mutex::new(None),
             progressive_plans: Mutex::new(HashMap::new()),
+            delayed_header_durations: Mutex::new(HashMap::new()),
         });
 
         let app = Router::new()
@@ -491,6 +493,8 @@ impl MockUpstreamServer {
                 "/progressive/{id}",
                 get(serve_progressive).head(serve_progressive),
             )
+            .route("/delayed-headers/{id}", get(serve_delayed_headers))
+            .route("/stalled-body/{id}", get(serve_stalled_body))
             .route("/slow/{id}", get(serve_slow))
             .route("/redirect-same/{id}", get(serve_redirect_same))
             .route("/redirect-cross/{id}", get(serve_redirect_cross))
@@ -534,6 +538,14 @@ impl MockUpstreamServer {
             .lock()
             .expect("lock")
             .insert(id.to_owned(), plan);
+    }
+
+    pub fn set_delayed_header_duration(&self, id: &str, delay: Duration) {
+        self.state
+            .delayed_header_durations
+            .lock()
+            .expect("lock")
+            .insert(id.to_owned(), delay);
     }
 
     pub async fn shutdown(self) {
@@ -746,6 +758,48 @@ impl Drop for SlowStreamDropGuard {
             .slow_streams_dropped
             .fetch_add(1, Ordering::AcqRel);
     }
+}
+
+async fn serve_delayed_headers(
+    State(state): State<Arc<UpstreamState>>,
+    Path(id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if !inspect_incoming_headers(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "missing upstream secret").into_response();
+    }
+    let delay = state
+        .delayed_header_durations
+        .lock()
+        .expect("lock")
+        .get(&id)
+        .copied()
+        .unwrap_or(Duration::ZERO);
+    tokio::time::sleep(delay).await;
+    serve_virtual_bytes(1024, method, &headers, "video/mp4")
+}
+
+async fn serve_stalled_body(
+    State(state): State<Arc<UpstreamState>>,
+    Path(_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !inspect_incoming_headers(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "missing upstream secret").into_response();
+    }
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+    tokio::spawn(async move {
+        let _ = tx.send(Ok(Bytes::from(expected_pattern(0, 1024)))).await;
+        std::future::pending::<()>().await;
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "video/mp4")
+        .header(ACCEPT_RANGES, "bytes")
+        .body(Body::from_stream(stream))
+        .expect("stalled response")
 }
 
 async fn serve_slow(
