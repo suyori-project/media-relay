@@ -1,4 +1,5 @@
-//! Upstream HTTP fetch loop with policy-validated manual redirects and cross-origin header stripping.
+//! Upstream HTTP fetch loop with policy-validated manual redirects and cross-origin
+//! header stripping, plus re-exported prefix-scoped HLS subpath confinement helpers.
 
 use std::io;
 
@@ -14,6 +15,8 @@ use crate::policy::{PolicyError, ValidatedGrant, validate_redirect_target};
 use crate::stream::StreamContext;
 use crate::stream::headers::extract_safe_client_headers;
 
+pub(crate) use crate::stream::hls::{resolve_hls_subpath, validate_hls_filename};
+
 /// Result of fetching the upstream target across allowed redirect hops.
 pub(crate) enum FetchOutcome {
     /// Relayable or terminal upstream HTTP response.
@@ -22,11 +25,12 @@ pub(crate) enum FetchOutcome {
     UpstreamRejected(u16),
 }
 
-/// Fetch the upstream URL, manually validating every redirect hop and stripping
+/// Fetch `target_url` under `grant`, manually validating every redirect hop and stripping
 /// upstream credentials/headers on cross-origin redirects.
 pub(crate) async fn fetch_upstream_with_redirects(
     ctx: &StreamContext,
     grant: &ValidatedGrant,
+    target_url: &Url,
     method: &Method,
     client_headers: &HeaderMap,
     permit: &StreamPermit,
@@ -38,7 +42,7 @@ pub(crate) async fn fetch_upstream_with_redirects(
         .unwrap_or(ctx.default_upstream_timeout);
     let forward_headers = extract_safe_client_headers(client_headers, grant.supports_byte_range);
 
-    let mut current_url: Url = grant.upstream_url.clone();
+    let mut current_url: Url = target_url.clone();
     let mut attach_origin_headers = true;
     let mut redirects_followed: u32 = 0;
 

@@ -1,5 +1,6 @@
-//! Axum HTTP routers for `/media/streams/{ticket}`, `/media/assets/{ticket}`,
-//! `/healthz`, `/readyz`, and `/metrics` with ticket-redacted structured logging.
+//! Axum HTTP routers for `/media/streams/{ticket}`, `/media/streams/{ticket}/{filename}`,
+//! `/media/assets/{ticket}`, `/healthz`, `/readyz`, and `/metrics` with ticket-redacted
+//! structured logging.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -7,7 +8,7 @@ use std::time::Instant;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use serde_json::json;
@@ -16,7 +17,7 @@ use tracing::info;
 use crate::error::RelayHttpError;
 use crate::metrics::MetricsRegistry;
 use crate::revocation::RevocationState;
-use crate::stream::{StreamContext, handle_media_request};
+use crate::stream::{StreamContext, handle_media_request, handle_stream_subpath_request};
 use crate::ticket::TicketKind;
 
 const OPENMETRICS_CONTENT_TYPE: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
@@ -34,6 +35,10 @@ pub(crate) struct HttpState {
 pub(crate) fn build_media_router(state: HttpState, include_metrics: bool) -> Router {
     let mut router = Router::new()
         .route("/media/streams/{ticket}", any(handle_stream_route))
+        .route(
+            "/media/streams/{ticket}/{filename}",
+            any(handle_stream_subpath_route),
+        )
         .route("/media/assets/{ticket}", any(handle_asset_route))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz));
@@ -63,6 +68,27 @@ async fn handle_stream_route(
         TicketKind::Stream,
         "/media/streams/[REDACTED]",
         &ticket,
+        None,
+        method,
+        &headers,
+    )
+    .await
+}
+
+async fn handle_stream_subpath_route(
+    State(state): State<HttpState>,
+    uri: Uri,
+    Path((ticket, filename)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response, RelayHttpError> {
+    let raw_subpath = extract_raw_subpath(&uri, &filename);
+    dispatch_redacted(
+        &state,
+        TicketKind::Stream,
+        "/media/streams/[REDACTED]/[SUBPATH]",
+        &ticket,
+        Some(raw_subpath.as_str()),
         method,
         &headers,
     )
@@ -80,10 +106,24 @@ async fn handle_asset_route(
         TicketKind::Asset,
         "/media/assets/[REDACTED]",
         &ticket,
+        None,
         method,
         &headers,
     )
     .await
+}
+
+fn extract_raw_subpath(uri: &Uri, decoded_filename: &str) -> String {
+    let raw_segment = uri
+        .path()
+        .strip_prefix("/media/streams/")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(_, seg)| seg)
+        .unwrap_or(decoded_filename);
+    match uri.query() {
+        Some(query) => format!("{raw_segment}?{query}"),
+        None => raw_segment.to_owned(),
+    }
 }
 
 async fn dispatch_redacted(
@@ -91,12 +131,18 @@ async fn dispatch_redacted(
     kind: TicketKind,
     redacted_route: &'static str,
     ticket: &str,
+    subpath: Option<&str>,
     method: Method,
     headers: &HeaderMap,
 ) -> Result<Response, RelayHttpError> {
     let started = Instant::now();
     let method_name = method.as_str().to_owned();
-    let result = handle_media_request(&state.stream, kind, ticket, method, headers).await;
+    let result = match subpath {
+        Some(filename) => {
+            handle_stream_subpath_request(&state.stream, ticket, filename, method, headers).await
+        }
+        None => handle_media_request(&state.stream, kind, ticket, method, headers).await,
+    };
     let status = match &result {
         Ok(resp) => resp.status().as_u16(),
         Err(err) => err.status_code().as_u16(),

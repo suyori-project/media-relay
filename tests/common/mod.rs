@@ -487,6 +487,15 @@ impl MockUpstreamServer {
 
         let app = Router::new()
             .route("/media/{id}", get(serve_media).head(serve_media))
+            .route("/hls/{id}/{filename}", get(serve_hls).head(serve_hls))
+            .route(
+                "/hls-fallback/{id}/{filename}",
+                get(serve_hls_fallback).head(serve_hls_fallback),
+            )
+            .route(
+                "/hls-progressive/{id}/{filename}",
+                get(serve_hls_progressive).head(serve_hls_progressive),
+            )
             .route("/generic/{id}", get(serve_generic_ct))
             .route("/expired/{id}", get(serve_expired).head(serve_expired))
             .route(
@@ -596,6 +605,104 @@ async fn serve_generic_ct(
 ) -> Response {
     inspect_incoming_headers(&state, &headers);
     serve_virtual_bytes(1024, method, &headers, "application/octet-stream")
+}
+
+/// Deterministic HLS VOD playlist fixture served by `/hls/{id}/index.m3u8`.
+pub const MOCK_HLS_PLAYLIST: &str = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.000,\nseg_00000.m4s\n#EXTINF:4.000,\nseg_00001.ts\n#EXT-X-ENDLIST\n";
+
+async fn serve_hls(
+    State(state): State<Arc<UpstreamState>>,
+    Path((_id, filename)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if !inspect_incoming_headers(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "missing upstream secret").into_response();
+    }
+    if filename.ends_with(".m3u8") {
+        let builder = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/vnd.apple.mpegurl")
+            .header(CONTENT_LENGTH, MOCK_HLS_PLAYLIST.len().to_string())
+            .header(SET_COOKIE, "hls_origin_cookie=secret")
+            .header(SERVER, "secret-hls-worker")
+            .header(
+                HeaderName::from_static("x-upstream-internal"),
+                "secret-hls-pod",
+            );
+        return if method == Method::HEAD {
+            builder.body(Body::empty()).expect("hls head")
+        } else {
+            builder
+                .body(Body::from(MOCK_HLS_PLAYLIST))
+                .expect("hls playlist")
+        };
+    }
+    match filename.as_str() {
+        "init.mp4" => serve_virtual_bytes(768, method, &headers, "video/mp4"),
+        name if name.ends_with(".m4s") => {
+            serve_virtual_bytes(4096, method, &headers, "video/iso.segment")
+        }
+        name if name.ends_with(".ts") => serve_virtual_bytes(2048, method, &headers, "video/mp2t"),
+        _ => (StatusCode::OK, "UNEXPECTED_SIBLING_LEAK").into_response(),
+    }
+}
+
+async fn serve_hls_fallback(
+    State(state): State<Arc<UpstreamState>>,
+    Path((_id, filename)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if !inspect_incoming_headers(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "missing upstream secret").into_response();
+    }
+    if filename.ends_with(".m3u8") {
+        // Chunked/no Content-Length and missing Content-Type to verify relay fallback + no stale clamp.
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+        tokio::spawn(async move {
+            let _ = tx
+                .send(Ok(Bytes::from_static(MOCK_HLS_PLAYLIST.as_bytes())))
+                .await;
+        });
+        let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+        let builder = Response::builder().status(StatusCode::OK);
+        return if method == Method::HEAD {
+            builder.body(Body::empty()).expect("hls fallback head")
+        } else {
+            builder
+                .body(Body::from_stream(stream))
+                .expect("hls fallback body")
+        };
+    }
+    match filename.as_str() {
+        "init.mp4" => serve_virtual_bytes(768, method, &headers, "application/octet-stream"),
+        name if name.ends_with(".m4s") => {
+            serve_virtual_bytes(4096, method, &headers, "application/octet-stream")
+        }
+        name if name.ends_with(".ts") => {
+            let body = expected_pattern(0, 2048);
+            let builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_LENGTH, body.len().to_string());
+            if method == Method::HEAD {
+                builder.body(Body::empty()).expect("ts head")
+            } else {
+                builder.body(Body::from(body)).expect("ts body")
+            }
+        }
+        _ => (StatusCode::NOT_FOUND, "missing").into_response(),
+    }
+}
+
+async fn serve_hls_progressive(
+    State(state): State<Arc<UpstreamState>>,
+    Path((id, filename)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let key = format!("{id}/{filename}");
+    serve_progressive(State(state), Path(key), method, headers).await
 }
 
 fn serve_virtual_bytes(

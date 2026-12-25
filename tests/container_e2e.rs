@@ -23,8 +23,8 @@ use suyori_media_relay::ticket::TicketKind;
 use uuid::Uuid;
 
 use common::{
-    MockControlServer, MockUpstreamServer, ProgressivePlan, expected_pattern, make_grant,
-    sign_ticket,
+    MOCK_HLS_PLAYLIST, MockControlServer, MockUpstreamServer, ProgressivePlan, expected_pattern,
+    make_grant, sign_ticket,
 };
 
 const TEST_SIGNING_KEY: &[u8] = b"suyori-container-e2e-signing-key-32-bytes!";
@@ -325,6 +325,20 @@ async fn multi_container_relay_end_to_end_verification() {
         loopback_policy(),
         RelayGrantLimits::default(),
     ));
+    let mut hls_grant = make_grant(
+        "c-hls",
+        "c-sess-hls",
+        RelayGrantKind::RELAY_GRANT_KIND_STREAM,
+        1,
+        upstream.url("/hls/c-ep1/index.m3u8"),
+        300,
+        true,
+        loopback_policy(),
+        RelayGrantLimits::default(),
+    );
+    hls_grant.content_type = Some("application/vnd.apple.mpegurl".into());
+    hls_grant.content_length = Some(13);
+    control.insert_grant(hls_grant);
 
     let replica_1 = ContainerGuard::start(
         &runtime,
@@ -581,6 +595,77 @@ async fn multi_container_relay_end_to_end_verification() {
         expected_pattern(0, 2048)
     );
 
+    // (5b) Prefix-scoped HLS subpath routing: playlist + init + segment, zero extra Core RPCs,
+    //      disallowed filename rejection (400), and active revocation (410).
+    let t_hls = sign_ticket(
+        TEST_SIGNING_KEY,
+        "c-hls",
+        "c-sess-hls",
+        TicketKind::Stream,
+        300,
+    );
+    let resolves_before_hls = control.resolve_calls.load(Ordering::Acquire);
+    let hls_pl = client
+        .get(replica_1.url(&format!("/media/streams/{t_hls}/index.m3u8")))
+        .send()
+        .await
+        .expect("container hls playlist");
+    assert_eq!(hls_pl.status(), StatusCode::OK);
+    assert_eq!(
+        hls_pl.headers()["content-type"],
+        "application/vnd.apple.mpegurl"
+    );
+    assert_eq!(hls_pl.text().await.expect("hls pl text"), MOCK_HLS_PLAYLIST);
+
+    let hls_init = client
+        .get(replica_1.url(&format!("/media/streams/{t_hls}/init.mp4")))
+        .send()
+        .await
+        .expect("container hls init");
+    assert_eq!(hls_init.status(), StatusCode::OK);
+    assert_eq!(hls_init.headers()["content-type"], "video/mp4");
+    assert_eq!(
+        hls_init.bytes().await.expect("hls init bytes").as_ref(),
+        expected_pattern(0, 768)
+    );
+
+    let hls_seg = client
+        .get(replica_1.url(&format!("/media/streams/{t_hls}/seg_00000.m4s")))
+        .send()
+        .await
+        .expect("container hls seg");
+    assert_eq!(hls_seg.status(), StatusCode::OK);
+    assert_eq!(hls_seg.headers()["content-type"], "video/iso.segment");
+    assert_eq!(
+        hls_seg.bytes().await.expect("hls seg bytes").as_ref(),
+        expected_pattern(0, 4096)
+    );
+    assert_eq!(
+        control.resolve_calls.load(Ordering::Acquire),
+        resolves_before_hls + 1
+    );
+
+    let hls_bad = client
+        .get(replica_1.url(&format!("/media/streams/{t_hls}/other.mp4")))
+        .send()
+        .await
+        .expect("container hls bad");
+    assert_eq!(hls_bad.status(), StatusCode::BAD_REQUEST);
+
+    control.emit_revocation(
+        RevocationEventKind::REVOCATION_EVENT_KIND_SESSION_REVOKED,
+        "c-sess-hls",
+        "",
+        "hls_revoked_in_container_test",
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let hls_rev = client
+        .get(replica_1.url(&format!("/media/streams/{t_hls}/seg_00000.m4s")))
+        .send()
+        .await
+        .expect("container hls revoked");
+    assert_eq!(hls_rev.status(), StatusCode::GONE);
+
     // (6) Check container logs and /metrics never leak raw tickets, keys, or upstream secrets.
     let metrics_1 = client
         .get(replica_1.url("/metrics"))
@@ -623,6 +708,10 @@ async fn multi_container_relay_end_to_end_verification() {
             "raw ticket leaked to container logs!"
         );
         assert!(
+            !logs.contains(&t_hls),
+            "raw HLS ticket leaked to container logs!"
+        );
+        assert!(
             !logs.contains("top-secret-origin-token"),
             "upstream secret leaked to container logs!"
         );
@@ -643,6 +732,12 @@ async fn multi_container_relay_end_to_end_verification() {
             "ticket signing key leaked to container logs!"
         );
     }
+    assert!(
+        replica_1
+            .logs()
+            .contains("/media/streams/[REDACTED]/[SUBPATH]"),
+        "expected redacted HLS subpath route in replica_1 logs"
+    );
 
     drop(replica_1);
     drop(replica_2);

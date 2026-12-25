@@ -50,6 +50,8 @@ pub enum TicketError {
 /// Sanitized HTTP failure mapped to generic client-safe responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayHttpError {
+    /// Request subpath failed strict flat-filename or HLS allowlist validation.
+    BadRequest,
     /// HTTP method other than `GET`/`HEAD` (or preflight `OPTIONS` when CORS is configured).
     MethodNotAllowed,
     /// Ticket missing, malformed, tampered, or expired.
@@ -74,6 +76,7 @@ impl RelayHttpError {
     /// Associated HTTP status code.
     pub const fn status_code(self) -> StatusCode {
         match self {
+            Self::BadRequest => StatusCode::BAD_REQUEST,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
@@ -89,6 +92,7 @@ impl RelayHttpError {
     /// Stable machine-readable error code with zero upstream details.
     pub const fn code(self) -> &'static str {
         match self {
+            Self::BadRequest => "invalid_subpath",
             Self::MethodNotAllowed => "method_not_allowed",
             Self::Unauthorized => "invalid_or_expired_ticket",
             Self::Forbidden => "forbidden",
