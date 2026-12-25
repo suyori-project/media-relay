@@ -1,8 +1,10 @@
 //! HTTP `/media/` request orchestration: ticket verification, LRU cache lookup,
-//! single-flight grant resolution/renewal, and bounded-memory streaming dispatch.
+//! single-flight grant resolution/renewal, HLS subpath confinement, and streaming dispatch.
 
 mod body;
+mod grant;
 mod headers;
+mod hls;
 mod upstream;
 
 use std::sync::Arc;
@@ -12,23 +14,25 @@ use axum::body::Body;
 use axum::response::Response;
 use http::{HeaderMap, Method, StatusCode};
 use suyori_contracts::suyori::relay::v1::RelayRenewalReason;
-use time::OffsetDateTime;
-use tracing::debug;
+use url::Url;
 
-use crate::cache::{CacheInsertOutcome, GrantStore, PermitError};
-use crate::control::{ControlError, RelayControlClient};
+use crate::cache::{GrantStore, PermitError};
+use crate::control::RelayControlClient;
 use crate::error::RelayHttpError;
 use crate::metrics::{MetricsRegistry, RequestOutcome};
 use crate::policy::{UpstreamClients, ValidatedGrant};
 use crate::revocation::RevocationState;
-use crate::ticket::{TicketClaims, TicketKind, TicketSigner};
+use crate::ticket::{TicketKind, TicketSigner};
 
 use body::RelayBodyStream;
+use grant::{renew_grant_single_flight, resolve_or_cache_grant};
 use headers::{
-    build_retryable_503_response, cors_preflight_response, match_cors_origin,
+    ResponseResourceKind, build_retryable_503_response, cors_preflight_response, match_cors_origin,
     populate_response_headers,
 };
-use upstream::{FetchOutcome, fetch_upstream_with_redirects, record_policy_error};
+use upstream::{
+    FetchOutcome, fetch_upstream_with_redirects, resolve_hls_subpath, validate_hls_filename,
+};
 
 /// Shared runtime dependencies used to execute `/media/` streaming requests.
 #[derive(Clone)]
@@ -58,6 +62,44 @@ pub async fn handle_media_request(
     ctx: &StreamContext,
     expected_kind: TicketKind,
     raw_ticket: &str,
+    method: Method,
+    request_headers: &HeaderMap,
+) -> Result<Response, RelayHttpError> {
+    handle_media_request_inner(
+        ctx,
+        expected_kind,
+        raw_ticket,
+        None,
+        method,
+        request_headers,
+    )
+    .await
+}
+
+/// Handle a prefix-scoped HLS `/media/streams/{ticket}/{filename}` HTTP request.
+pub async fn handle_stream_subpath_request(
+    ctx: &StreamContext,
+    raw_ticket: &str,
+    subpath: &str,
+    method: Method,
+    request_headers: &HeaderMap,
+) -> Result<Response, RelayHttpError> {
+    handle_media_request_inner(
+        ctx,
+        TicketKind::Stream,
+        raw_ticket,
+        Some(subpath),
+        method,
+        request_headers,
+    )
+    .await
+}
+
+async fn handle_media_request_inner(
+    ctx: &StreamContext,
+    expected_kind: TicketKind,
+    raw_ticket: &str,
+    subpath: Option<&str>,
     method: Method,
     request_headers: &HeaderMap,
 ) -> Result<Response, RelayHttpError> {
@@ -100,6 +142,13 @@ pub async fn handle_media_request(
         return Err(RelayHttpError::Gone);
     }
 
+    if let Some(filename) = subpath
+        && let Err(err) = validate_hls_filename(filename)
+    {
+        record_error_outcome(&ctx.metrics, kind_label, err);
+        return Err(err);
+    }
+
     let (mut grant, mut already_renewed) =
         match resolve_or_cache_grant(ctx, raw_ticket, &claims).await {
             Ok(res) => res,
@@ -108,6 +157,14 @@ pub async fn handle_media_request(
                 return Err(err);
             }
         };
+
+    let (mut target_url, mut resource_kind) = match resolve_request_target(&grant, subpath) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            record_error_outcome(&ctx.metrics, kind_label, err);
+            return Err(err);
+        }
+    };
 
     let permit = match ctx.store.acquire_stream_permit(&grant) {
         Ok(permit) => permit,
@@ -124,7 +181,16 @@ pub async fn handle_media_request(
     };
 
     let upstream_response = loop {
-        match fetch_upstream_with_redirects(ctx, &grant, &method, request_headers, &permit).await {
+        match fetch_upstream_with_redirects(
+            ctx,
+            &grant,
+            &target_url,
+            &method,
+            request_headers,
+            &permit,
+        )
+        .await
+        {
             Ok(FetchOutcome::Response(resp)) => break resp,
             Ok(FetchOutcome::UpstreamRejected(status_code)) => {
                 if !already_renewed && grant.renewable {
@@ -141,7 +207,17 @@ pub async fn handle_media_request(
                     {
                         Ok(renewed) => {
                             grant = renewed;
-                            continue;
+                            match resolve_request_target(&grant, subpath) {
+                                Ok((next_url, next_kind)) => {
+                                    target_url = next_url;
+                                    resource_kind = next_kind;
+                                    continue;
+                                }
+                                Err(err) => {
+                                    record_error_outcome(&ctx.metrics, kind_label, err);
+                                    return Err(err);
+                                }
+                            }
                         }
                         Err(err) => {
                             record_error_outcome(&ctx.metrics, kind_label, err);
@@ -207,6 +283,7 @@ pub async fn handle_media_request(
         status,
         &method,
         matched_cors_origin.as_deref(),
+        resource_kind,
     );
 
     let response = if method == Method::HEAD
@@ -240,173 +317,16 @@ pub async fn handle_media_request(
     Ok(response)
 }
 
-async fn resolve_or_cache_grant(
-    ctx: &StreamContext,
-    raw_ticket: &str,
-    claims: &TicketClaims,
-) -> Result<(Arc<ValidatedGrant>, bool), RelayHttpError> {
-    let now = OffsetDateTime::now_utc();
-    if let Some(cached) = ctx.store.get(claims) {
-        ctx.metrics.grant_cache_hits.inc();
-        if cached.expires_at > now {
-            return Ok((cached, false));
+fn resolve_request_target(
+    grant: &ValidatedGrant,
+    subpath: Option<&str>,
+) -> Result<(Url, ResponseResourceKind), RelayHttpError> {
+    match subpath {
+        Some(filename) => {
+            let resolved = resolve_hls_subpath(grant, filename)?;
+            Ok((resolved.url, resolved.kind.resource_kind()))
         }
-        if !cached.renewable {
-            ctx.store.evict_grant(&claims.gid);
-            return Err(RelayHttpError::Gone);
-        }
-        let renewed = renew_grant_single_flight(
-            ctx,
-            raw_ticket,
-            claims,
-            &cached,
-            RelayRenewalReason::RELAY_RENEWAL_REASON_GRANT_EXPIRED,
-            None,
-        )
-        .await?;
-        return Ok((renewed, true));
-    }
-
-    let flight = ctx.store.flight_lock(&claims.gid);
-    let _guard = flight.lock().await;
-
-    let now = OffsetDateTime::now_utc();
-    if let Some(cached) = ctx.store.get(claims) {
-        if cached.expires_at > now {
-            ctx.metrics.grant_cache_hits.inc();
-            return Ok((cached, false));
-        }
-        if !cached.renewable {
-            ctx.store.evict_grant(&claims.gid);
-            return Err(RelayHttpError::Gone);
-        }
-        let renewed = renew_grant_locked(
-            ctx,
-            raw_ticket,
-            claims,
-            &cached,
-            RelayRenewalReason::RELAY_RENEWAL_REASON_GRANT_EXPIRED,
-            None,
-        )
-        .await?;
-        return Ok((renewed, true));
-    }
-
-    ctx.metrics.grant_cache_misses.inc();
-    let started_gen = ctx.store.generation();
-    let raw_grant = ctx
-        .control
-        .resolve_grant(raw_ticket, claims.k)
-        .await
-        .map_err(|err| err.to_http_error())?;
-
-    let validated = ValidatedGrant::from_proto(raw_grant, claims.k, &claims.gid, &claims.sid)
-        .map_err(|err| {
-            record_policy_error(&ctx.metrics, err);
-            RelayHttpError::BadGateway
-        })?;
-    if validated.expires_at <= OffsetDateTime::now_utc() {
-        return Err(RelayHttpError::Gone);
-    }
-
-    let (outcome, stored) = ctx.store.insert_checked(validated, started_gen);
-    match outcome {
-        CacheInsertOutcome::Stored => Ok((stored, false)),
-        CacheInsertOutcome::RevokedInFlight => Err(RelayHttpError::Gone),
-    }
-}
-
-async fn renew_grant_single_flight(
-    ctx: &StreamContext,
-    raw_ticket: &str,
-    claims: &TicketClaims,
-    stale_grant: &ValidatedGrant,
-    reason: RelayRenewalReason,
-    upstream_status: Option<u32>,
-) -> Result<Arc<ValidatedGrant>, RelayHttpError> {
-    let flight = ctx.store.flight_lock(&claims.gid);
-    let _guard = flight.lock().await;
-    renew_grant_locked(
-        ctx,
-        raw_ticket,
-        claims,
-        stale_grant,
-        reason,
-        upstream_status,
-    )
-    .await
-}
-
-async fn renew_grant_locked(
-    ctx: &StreamContext,
-    raw_ticket: &str,
-    claims: &TicketClaims,
-    stale_grant: &ValidatedGrant,
-    reason: RelayRenewalReason,
-    upstream_status: Option<u32>,
-) -> Result<Arc<ValidatedGrant>, RelayHttpError> {
-    let now = OffsetDateTime::now_utc();
-    if let Some(current) = ctx.store.get(claims)
-        && current.revision > stale_grant.revision
-        && current.expires_at > now
-    {
-        return Ok(current);
-    }
-
-    let started_gen = ctx.store.generation();
-    let raw_grant = match ctx
-        .control
-        .renew_grant(
-            raw_ticket,
-            &stale_grant.grant_id,
-            stale_grant.revision,
-            reason,
-            upstream_status,
-        )
-        .await
-    {
-        Ok(grant) => grant,
-        Err(err) => {
-            ctx.metrics.record_renewal("error");
-            if matches!(
-                err,
-                ControlError::NotFound
-                    | ControlError::FailedPrecondition
-                    | ControlError::PermissionDenied
-            ) {
-                ctx.store.evict_grant(&stale_grant.grant_id);
-            }
-            return Err(err.to_http_error());
-        }
-    };
-
-    let validated = ValidatedGrant::from_proto(raw_grant, claims.k, &claims.gid, &claims.sid)
-        .map_err(|err| {
-            ctx.metrics.record_renewal("error");
-            record_policy_error(&ctx.metrics, err);
-            RelayHttpError::BadGateway
-        })?;
-    if validated.expires_at <= OffsetDateTime::now_utc() {
-        ctx.metrics.record_renewal("error");
-        ctx.store.evict_grant(&stale_grant.grant_id);
-        return Err(RelayHttpError::Gone);
-    }
-
-    let (outcome, stored) = ctx.store.insert_checked(validated, started_gen);
-    match outcome {
-        CacheInsertOutcome::Stored => {
-            ctx.metrics.record_renewal("success");
-            debug!(
-                grant_id = %stored.grant_id,
-                revision = stored.revision,
-                "renewed upstream relay grant"
-            );
-            Ok(stored)
-        }
-        CacheInsertOutcome::RevokedInFlight => {
-            ctx.metrics.record_renewal("error");
-            Err(RelayHttpError::Gone)
-        }
+        None => Ok((grant.upstream_url.clone(), ResponseResourceKind::Direct)),
     }
 }
 
@@ -435,7 +355,8 @@ fn effective_rate_limit(grant_bps: Option<u64>, default_bps: Option<u64>) -> Opt
 fn record_error_outcome(metrics: &MetricsRegistry, kind_label: &'static str, err: RelayHttpError) {
     let outcome = match err {
         RelayHttpError::Gone => RequestOutcome::Revoked,
-        RelayHttpError::Unauthorized
+        RelayHttpError::BadRequest
+        | RelayHttpError::Unauthorized
         | RelayHttpError::Forbidden
         | RelayHttpError::MethodNotAllowed
         | RelayHttpError::TooManyRequests => RequestOutcome::Rejected,

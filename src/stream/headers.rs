@@ -21,6 +21,18 @@ const DEFAULT_RETRY_AFTER_VALUE: &str = "1";
 /// aligned with Core's progressive transform grant timeout.
 const MAX_RETRY_AFTER_SECS: u64 = 30;
 const CORP_HEADER: HeaderName = HeaderName::from_static("cross-origin-resource-policy");
+const HLS_PLAYLIST_CONTENT_TYPE: &str = "application/vnd.apple.mpegurl";
+
+/// Resource classification controlling `Content-Type` and `Content-Length` fallback fidelity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponseResourceKind {
+    /// Direct single-file `/media/streams/{ticket}` or `/media/assets/{ticket}` response.
+    Direct,
+    /// HLS playlist served via `/media/streams/{ticket}/{playlist}.m3u8`.
+    HlsPlaylist,
+    /// HLS sibling segment served via `/media/streams/{ticket}/{segment}` with extension MIME fallback.
+    HlsSegment(&'static str),
+}
 
 /// Extract only safe range/conditional client headers; strips `Cookie`, `Authorization`, etc.
 pub(crate) fn extract_safe_client_headers(
@@ -57,13 +69,22 @@ pub(crate) fn populate_response_headers(
     status: StatusCode,
     method: &Method,
     matched_cors_origin: Option<&str>,
+    resource_kind: ResponseResourceKind,
 ) {
-    let chosen_ct = choose_content_type(upstream.get(CONTENT_TYPE), grant.content_type.as_ref());
+    let fallback_ct = match resource_kind {
+        ResponseResourceKind::Direct => grant.content_type.clone(),
+        ResponseResourceKind::HlsPlaylist => {
+            Some(HeaderValue::from_static(HLS_PLAYLIST_CONTENT_TYPE))
+        }
+        ResponseResourceKind::HlsSegment(mime) => Some(HeaderValue::from_static(mime)),
+    };
+    let chosen_ct = choose_content_type(upstream.get(CONTENT_TYPE), fallback_ct.as_ref());
     target.insert(CONTENT_TYPE, chosen_ct);
 
     if let Some(len) = upstream.get(CONTENT_LENGTH) {
         target.insert(CONTENT_LENGTH, len.clone());
-    } else if (status == StatusCode::OK || *method == Method::HEAD)
+    } else if resource_kind == ResponseResourceKind::Direct
+        && (status == StatusCode::OK || *method == Method::HEAD)
         && let Some(expected_len) = grant.content_length
         && let Ok(val) = HeaderValue::from_str(&expected_len.to_string())
     {
@@ -249,117 +270,5 @@ fn is_safe_validator_header(value: &HeaderValue) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use http::header::{LOCATION, SERVER, SET_COOKIE, WWW_AUTHENTICATE};
-
-    #[test]
-    fn sanitize_retry_after_accepts_positive_bounded_integers() {
-        assert_eq!(sanitize_retry_after(None), "1");
-        assert_eq!(
-            sanitize_retry_after(Some(&HeaderValue::from_static("1"))),
-            "1"
-        );
-        assert_eq!(
-            sanitize_retry_after(Some(&HeaderValue::from_static("5"))),
-            "5"
-        );
-        assert_eq!(
-            sanitize_retry_after(Some(&HeaderValue::from_static("30"))),
-            "30"
-        );
-        assert_eq!(
-            sanitize_retry_after(Some(&HeaderValue::from_static(" 7 "))),
-            "7"
-        );
-        assert_eq!(
-            sanitize_retry_after(Some(&HeaderValue::from_static("005"))),
-            "5"
-        );
-    }
-
-    #[test]
-    fn sanitize_retry_after_clamps_oversized_integers() {
-        assert_eq!(
-            sanitize_retry_after(Some(&HeaderValue::from_static("31"))),
-            "30"
-        );
-        assert_eq!(
-            sanitize_retry_after(Some(&HeaderValue::from_static("120"))),
-            "30"
-        );
-        assert_eq!(
-            sanitize_retry_after(Some(&HeaderValue::from_static("999999"))),
-            "30"
-        );
-    }
-
-    #[test]
-    fn sanitize_retry_after_rejects_unsafe_or_invalid_values() {
-        for bad in [
-            "",
-            "   ",
-            "0",
-            "000",
-            "-1",
-            "+1",
-            "1.5",
-            "1 2",
-            "abc",
-            "1; evil=x",
-            "1, 2",
-            "Wed, 21 Oct 2015 07:28:00 GMT",
-            "999999999999999999999999999999",
-        ] {
-            let val = HeaderValue::from_str(bad).expect("header value");
-            assert_eq!(sanitize_retry_after(Some(&val)), "1", "for input `{bad}`");
-        }
-        let non_utf8 = HeaderValue::from_bytes(b"\xff\xfe").expect("non-utf8 header");
-        assert_eq!(sanitize_retry_after(Some(&non_utf8)), "1");
-        let with_ctrl = HeaderValue::from_bytes(b"\t1").expect("tab header");
-        assert_eq!(sanitize_retry_after(Some(&with_ctrl)), "1");
-    }
-
-    #[test]
-    fn retryable_503_response_strips_upstream_headers_and_sets_cors() {
-        let mut upstream = HeaderMap::new();
-        upstream.insert(RETRY_AFTER, HeaderValue::from_static("120"));
-        upstream.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-        upstream.insert(CONTENT_LENGTH, HeaderValue::from_static("999999999"));
-        upstream.insert(SET_COOKIE, HeaderValue::from_static("leak=secret"));
-        upstream.insert(SERVER, HeaderValue::from_static("internal-node"));
-        upstream.insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer realm=x"));
-        upstream.insert(LOCATION, HeaderValue::from_static("/secret"));
-        upstream.insert(
-            HeaderName::from_static("x-upstream-internal"),
-            HeaderValue::from_static("secret"),
-        );
-
-        let same_origin = build_retryable_503_response(&upstream, None);
-        assert_eq!(same_origin.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(same_origin.headers()[RETRY_AFTER], "30");
-        assert_eq!(same_origin.headers()[CACHE_CONTROL], "no-store");
-        assert_eq!(same_origin.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
-        assert_eq!(same_origin.headers()[REFERRER_POLICY], "no-referrer");
-        assert_eq!(
-            same_origin.headers()[ACCESS_CONTROL_EXPOSE_HEADERS],
-            "Retry-After"
-        );
-        assert_eq!(same_origin.headers()[CORP_HEADER], "same-origin");
-        assert!(same_origin.headers().get(CONTENT_TYPE).is_none());
-        assert!(same_origin.headers().get(CONTENT_LENGTH).is_none());
-        assert!(same_origin.headers().get(SET_COOKIE).is_none());
-        assert!(same_origin.headers().get(SERVER).is_none());
-        assert!(same_origin.headers().get(WWW_AUTHENTICATE).is_none());
-        assert!(same_origin.headers().get(LOCATION).is_none());
-        assert!(same_origin.headers().get("x-upstream-internal").is_none());
-
-        let cors = build_retryable_503_response(&upstream, Some("https://app.example"));
-        assert_eq!(
-            cors.headers()[ACCESS_CONTROL_ALLOW_ORIGIN],
-            "https://app.example"
-        );
-        assert_eq!(cors.headers()[VARY], "Origin");
-        assert_eq!(cors.headers()[CORP_HEADER], "cross-origin");
-    }
-}
+#[path = "headers_tests.rs"]
+mod tests;
