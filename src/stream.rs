@@ -251,14 +251,14 @@ async fn handle_media_request_inner(
         return Err(RelayHttpError::BadGateway);
     }
 
-    if status == StatusCode::SERVICE_UNAVAILABLE {
+    if let Some(retryable_status) = retryable_upstream_status_label(status) {
         let response = build_retryable_503_response(
             upstream_response.headers(),
             matched_cors_origin.as_deref(),
         );
         drop(upstream_response);
         drop(permit);
-        ctx.metrics.record_upstream_retryable("503");
+        ctx.metrics.record_upstream_retryable(retryable_status);
         ctx.metrics
             .record_request(kind_label, RequestOutcome::Retryable);
         return Ok(response);
@@ -339,8 +339,17 @@ fn is_relayable_status(status: StatusCode) -> bool {
             | StatusCode::NOT_MODIFIED
             | StatusCode::PRECONDITION_FAILED
             | StatusCode::RANGE_NOT_SATISFIABLE
+            | StatusCode::TOO_MANY_REQUESTS
             | StatusCode::SERVICE_UNAVAILABLE
     )
+}
+
+fn retryable_upstream_status_label(status: StatusCode) -> Option<&'static str> {
+    match status {
+        StatusCode::TOO_MANY_REQUESTS => Some("429"),
+        StatusCode::SERVICE_UNAVAILABLE => Some("503"),
+        _ => None,
+    }
 }
 
 fn effective_rate_limit(grant_bps: Option<u64>, default_bps: Option<u64>) -> Option<u64> {
@@ -366,4 +375,67 @@ fn record_error_outcome(metrics: &MetricsRegistry, kind_label: &'static str, err
         | RelayHttpError::GatewayTimeout => RequestOutcome::Error,
     };
     metrics.record_request(kind_label, outcome);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relayable_status_accepts_429_and_503_and_rejects_fatal_statuses() {
+        for allowed in [
+            StatusCode::OK,
+            StatusCode::NO_CONTENT,
+            StatusCode::PARTIAL_CONTENT,
+            StatusCode::NOT_MODIFIED,
+            StatusCode::PRECONDITION_FAILED,
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(
+                is_relayable_status(allowed),
+                "expected {allowed} to be relayable"
+            );
+        }
+
+        for rejected in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::NOT_FOUND,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(
+                !is_relayable_status(rejected),
+                "expected {rejected} to be rejected as non-relayable"
+            );
+        }
+    }
+
+    #[test]
+    fn retryable_upstream_status_label_maps_429_and_503_only() {
+        assert_eq!(
+            retryable_upstream_status_label(StatusCode::TOO_MANY_REQUESTS),
+            Some("429")
+        );
+        assert_eq!(
+            retryable_upstream_status_label(StatusCode::SERVICE_UNAVAILABLE),
+            Some("503")
+        );
+        for non_retryable in [
+            StatusCode::OK,
+            StatusCode::PARTIAL_CONTENT,
+            StatusCode::NOT_MODIFIED,
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            assert_eq!(
+                retryable_upstream_status_label(non_retryable),
+                None,
+                "expected {non_retryable} not to map to a retryable label"
+            );
+        }
+    }
 }

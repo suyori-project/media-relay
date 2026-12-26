@@ -17,7 +17,7 @@ const EXPOSE_HEADERS_VALUE: &str =
     "Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag, X-Suyori-Subtitle-Complete";
 const RETRYABLE_EXPOSE_HEADERS_VALUE: &str = "Retry-After";
 const DEFAULT_RETRY_AFTER_VALUE: &str = "1";
-/// Maximum `Retry-After` delay (in seconds) relayed from upstream `503` responses,
+/// Maximum `Retry-After` delay (in seconds) relayed from retryable upstream `429`/`503` responses,
 /// aligned with Core's progressive transform grant timeout.
 const MAX_RETRY_AFTER_SECS: u64 = 30;
 const CORP_HEADER: HeaderName = HeaderName::from_static("cross-origin-resource-policy");
@@ -150,8 +150,8 @@ pub(crate) fn populate_response_headers(
     apply_cors_headers(target, matched_cors_origin);
 }
 
-/// Build an empty, sanitized retryable `503 Service Unavailable` response.
-/// Never copies arbitrary upstream headers or body bytes.
+/// Build an empty, sanitized retryable `503 Service Unavailable` response for retryable
+/// upstream `429` or `503` responses. Never copies arbitrary upstream headers or body bytes.
 pub(crate) fn build_retryable_503_response(
     upstream_headers: &HeaderMap,
     matched_cors_origin: Option<&str>,

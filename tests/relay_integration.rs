@@ -19,8 +19,8 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use common::{
-    MockControlServer, MockUpstreamServer, ProgressivePlan, expected_pattern, make_grant,
-    sign_ticket,
+    MockControlServer, MockUpstreamServer, ProgressivePlan, RateLimitPlan, expected_pattern,
+    make_grant, sign_ticket,
 };
 
 const TEST_SIGNING_KEY: &[u8] = b"suyori-media-relay-integration-signing-key-32b";
@@ -1420,6 +1420,311 @@ async fn grant_upstream_timeout_exceeds_read_timeout_and_stalled_body_times_out(
     assert!(
         metrics.contains("suyori_media_relay_upstream_errors_total{reason=\"timeout\"} 2"),
         "expected 2 timeout errors in:\n{metrics}"
+    );
+
+    relay.shutdown().await;
+    upstream.shutdown().await;
+    control.shutdown().await;
+}
+
+#[tokio::test]
+async fn retryable_429_relayed_as_503_with_sanitized_retry_after_and_metrics() {
+    let control =
+        MockControlServer::start(Some(TEST_CONTROL_TOKEN.into()), Duration::from_millis(500)).await;
+    let upstream = MockUpstreamServer::start(
+        8192,
+        Some(("x-upstream-secret".into(), "top-secret-origin-token".into())),
+    )
+    .await;
+
+    // 1. Upstream 429 with explicit Retry-After: 5 on a Range stream, then 206 on retry.
+    upstream.set_rate_limit_plan(
+        "range-429",
+        RateLimitPlan {
+            remaining_429: 1,
+            retry_after: Some("5".into()),
+            virtual_size: 8192,
+            content_type: "video/mp4",
+            error_body_min_len: 0,
+        },
+    );
+    // 2. Upstream 429 without Retry-After on an asset, defaults to Retry-After: 1, then 200 OK.
+    upstream.set_rate_limit_plan(
+        "no-ra-429",
+        RateLimitPlan {
+            remaining_429: 1,
+            retry_after: None,
+            virtual_size: 2048,
+            content_type: "text/vtt",
+            error_body_min_len: 0,
+        },
+    );
+    // 3. Upstream 429 with oversized Retry-After + oversized error body > max_response_bytes -> clamped to 30, empty body.
+    upstream.set_rate_limit_plan(
+        "huge-ra-429",
+        RateLimitPlan {
+            remaining_429: 1,
+            retry_after: Some("120".into()),
+            virtual_size: 2048,
+            content_type: "text/vtt",
+            error_body_min_len: 8192,
+        },
+    );
+    // 4. Upstream 429 with malicious Retry-After -> sanitized to 1.
+    upstream.set_rate_limit_plan(
+        "bad-ra-429",
+        RateLimitPlan {
+            remaining_429: 1,
+            retry_after: Some("evil; injected=1".into()),
+            virtual_size: 1024,
+            content_type: "video/mp4",
+            error_body_min_len: 0,
+        },
+    );
+    // 5. Upstream 429 without Retry-After on HEAD -> defaults to 1.
+    upstream.set_rate_limit_plan(
+        "head-no-ra-429",
+        RateLimitPlan {
+            remaining_429: 1,
+            retry_after: None,
+            virtual_size: 1024,
+            content_type: "video/mp4",
+            error_body_min_len: 0,
+        },
+    );
+
+    control.insert_grant(make_grant(
+        "g-429-range",
+        "s-429",
+        RelayGrantKind::RELAY_GRANT_KIND_STREAM,
+        1,
+        upstream.url("/rate-limited/range-429"),
+        300,
+        true,
+        loopback_policy(),
+        RelayGrantLimits {
+            max_concurrent_streams: 1,
+            ..Default::default()
+        },
+    ));
+    control.insert_grant(make_grant(
+        "g-429-no-ra",
+        "s-429",
+        RelayGrantKind::RELAY_GRANT_KIND_ASSET,
+        1,
+        upstream.url("/rate-limited/no-ra-429"),
+        300,
+        false,
+        loopback_policy(),
+        RelayGrantLimits::default(),
+    ));
+    control.insert_grant(make_grant(
+        "g-429-huge",
+        "s-429",
+        RelayGrantKind::RELAY_GRANT_KIND_ASSET,
+        1,
+        upstream.url("/rate-limited/huge-ra-429"),
+        300,
+        false,
+        loopback_policy(),
+        RelayGrantLimits {
+            max_concurrent_streams: 1,
+            max_response_bytes: Some(4096),
+            ..Default::default()
+        },
+    ));
+    for (gid, path) in [
+        ("g-429-bad", "/rate-limited/bad-ra-429"),
+        ("g-429-head", "/rate-limited/head-no-ra-429"),
+    ] {
+        control.insert_grant(make_grant(
+            gid,
+            "s-429",
+            RelayGrantKind::RELAY_GRANT_KIND_STREAM,
+            1,
+            upstream.url(path),
+            300,
+            false,
+            loopback_policy(),
+            RelayGrantLimits::default(),
+        ));
+    }
+
+    let mut cfg = default_test_config("relay-429");
+    cfg.cors_allow_origins = vec!["https://app.example".into()];
+    let relay = RunningRelay::start(control.base_url(), cfg).await;
+    relay.wait_ready().await;
+    let client = reqwest::Client::new();
+
+    let assert_sanitized_429_as_503 = |resp: &reqwest::Response, expected_ra: &str| {
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()["retry-after"], expected_ra);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(resp.headers()["referrer-policy"], "no-referrer");
+        assert_eq!(
+            resp.headers()["access-control-expose-headers"],
+            "Retry-After"
+        );
+        for stripped in [
+            "set-cookie",
+            "server",
+            "www-authenticate",
+            "location",
+            "x-upstream-internal",
+            "x-ratelimit-remaining",
+            "content-type",
+        ] {
+            assert!(
+                resp.headers().get(stripped).is_none(),
+                "upstream header `{stripped}` leaked on relayed 429->503"
+            );
+        }
+    };
+
+    // 1. Upstream 429 with Retry-After: 5 + CORS Origin -> 503 + Retry-After: 5 + CORS, then 206 on retry.
+    let t_range = sign_ticket(
+        TEST_SIGNING_KEY,
+        "g-429-range",
+        "s-429",
+        TicketKind::Stream,
+        300,
+    );
+    let wait_resp = client
+        .get(relay.url(&format!("/media/streams/{t_range}")))
+        .header("Range", "bytes=0-1023")
+        .header("Origin", "https://app.example")
+        .send()
+        .await
+        .expect("rate-limited 429");
+    assert_sanitized_429_as_503(&wait_resp, "5");
+    assert_eq!(
+        wait_resp.headers()["access-control-allow-origin"],
+        "https://app.example"
+    );
+    assert_eq!(wait_resp.headers()["vary"], "Origin");
+    assert_eq!(
+        wait_resp.headers()["cross-origin-resource-policy"],
+        "cross-origin"
+    );
+    assert!(wait_resp.bytes().await.expect("empty body").is_empty());
+    // Concurrency permit was released immediately and no renewal RPC fired.
+    assert_eq!(relay.relay.store().active_stream_count(), 0);
+    assert_eq!(control.renew_calls.load(Ordering::Acquire), 0);
+
+    let ok_206 = client
+        .get(relay.url(&format!("/media/streams/{t_range}")))
+        .header("Range", "bytes=0-1023")
+        .send()
+        .await
+        .expect("retry 206 after 429");
+    assert_eq!(ok_206.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(ok_206.headers()["content-range"], "bytes 0-1023/8192");
+    assert_eq!(
+        ok_206.bytes().await.expect("206 bytes").as_ref(),
+        expected_pattern(0, 1024)
+    );
+    assert_eq!(control.resolve_calls.load(Ordering::Acquire), 1);
+    assert_eq!(control.renew_calls.load(Ordering::Acquire), 0);
+
+    // 2. Upstream 429 without Retry-After -> 503 with default Retry-After: 1, then 200 OK.
+    let t_no_ra = sign_ticket(
+        TEST_SIGNING_KEY,
+        "g-429-no-ra",
+        "s-429",
+        TicketKind::Asset,
+        300,
+    );
+    let no_ra_resp = client
+        .get(relay.url(&format!("/media/assets/{t_no_ra}")))
+        .send()
+        .await
+        .expect("429 without retry-after");
+    assert_sanitized_429_as_503(&no_ra_resp, "1");
+    assert_eq!(
+        no_ra_resp.headers()["cross-origin-resource-policy"],
+        "same-origin"
+    );
+    assert!(no_ra_resp.bytes().await.expect("empty body").is_empty());
+
+    let ok_200 = client
+        .get(relay.url(&format!("/media/assets/{t_no_ra}")))
+        .send()
+        .await
+        .expect("retry 200 after 429");
+    assert_eq!(ok_200.status(), StatusCode::OK);
+    assert_eq!(
+        ok_200.bytes().await.expect("200 bytes").as_ref(),
+        expected_pattern(0, 2048)
+    );
+
+    // 3. Oversized Retry-After + error body > max_response_bytes -> 503 + clamped Retry-After: 30, empty body.
+    let t_huge = sign_ticket(
+        TEST_SIGNING_KEY,
+        "g-429-huge",
+        "s-429",
+        TicketKind::Asset,
+        300,
+    );
+    let huge_resp = client
+        .get(relay.url(&format!("/media/assets/{t_huge}")))
+        .send()
+        .await
+        .expect("429 oversized retry-after");
+    assert_sanitized_429_as_503(&huge_resp, "30");
+    assert!(huge_resp.bytes().await.expect("empty huge body").is_empty());
+
+    // 4 & 5. Malicious Retry-After and HEAD without Retry-After -> 503 + Retry-After: 1, empty body.
+    for (gid, is_head) in [("g-429-bad", false), ("g-429-head", true)] {
+        let ticket = sign_ticket(TEST_SIGNING_KEY, gid, "s-429", TicketKind::Stream, 300);
+        let url = relay.url(&format!("/media/streams/{ticket}"));
+        let req = if is_head {
+            client.head(url)
+        } else {
+            client.get(url)
+        };
+        let resp = req.send().await.expect("sanitized 429");
+        assert_sanitized_429_as_503(&resp, "1");
+        assert!(resp.bytes().await.expect("empty body").is_empty());
+    }
+
+    assert_eq!(relay.relay.store().active_stream_count(), 0);
+    assert_eq!(control.renew_calls.load(Ordering::Acquire), 0);
+
+    // Verify Prometheus metrics: 5 retryable 429s (3 stream + 2 asset), zero upstream errors, zero 503-labeled retryables.
+    let metrics = client
+        .get(relay.url("/metrics"))
+        .send()
+        .await
+        .expect("metrics")
+        .text()
+        .await
+        .expect("metrics text");
+    assert!(
+        metrics.contains("suyori_media_relay_upstream_retryable_responses_total{status=\"429\"} 5"),
+        "expected 5 retryable 429 responses in:\n{metrics}"
+    );
+    assert!(
+        !metrics.contains("suyori_media_relay_upstream_retryable_responses_total{status=\"503\"}"),
+        "upstream 429 must be labeled status=\"429\", not \"503\":\n{metrics}"
+    );
+    assert!(
+        metrics
+            .contains("suyori_media_relay_requests_total{kind=\"stream\",outcome=\"Retryable\"} 3"),
+        "expected 3 stream retryable outcomes in:\n{metrics}"
+    );
+    assert!(
+        metrics
+            .contains("suyori_media_relay_requests_total{kind=\"asset\",outcome=\"Retryable\"} 2"),
+        "expected 2 asset retryable outcomes in:\n{metrics}"
+    );
+    assert!(
+        !metrics.contains("suyori_media_relay_upstream_errors_total{"),
+        "upstream 429 must not increment upstream_errors_total:\n{metrics}"
+    );
+    assert!(
+        !metrics.contains("outcome=\"Error\""),
+        "upstream 429 must not increment requests outcome=Error:\n{metrics}"
     );
 
     relay.shutdown().await;
