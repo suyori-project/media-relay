@@ -454,6 +454,16 @@ pub struct ProgressivePlan {
     pub error_body_min_len: usize,
 }
 
+/// Configurable sequence for a stateful `/rate-limited/{id}` upstream endpoint returning `429`.
+#[derive(Clone, Debug)]
+pub struct RateLimitPlan {
+    pub remaining_429: usize,
+    pub retry_after: Option<String>,
+    pub virtual_size: u64,
+    pub content_type: &'static str,
+    pub error_body_min_len: usize,
+}
+
 pub struct UpstreamState {
     pub virtual_size: u64,
     pub required_secret_header: Option<(String, String)>,
@@ -464,6 +474,7 @@ pub struct UpstreamState {
     pub slow_streams_dropped: AtomicUsize,
     pub cross_host_redirect_target: Mutex<Option<String>>,
     pub progressive_plans: Mutex<HashMap<String, ProgressivePlan>>,
+    pub rate_limit_plans: Mutex<HashMap<String, RateLimitPlan>>,
     pub delayed_header_durations: Mutex<HashMap<String, Duration>>,
 }
 
@@ -482,6 +493,7 @@ impl MockUpstreamServer {
             slow_streams_dropped: AtomicUsize::new(0),
             cross_host_redirect_target: Mutex::new(None),
             progressive_plans: Mutex::new(HashMap::new()),
+            rate_limit_plans: Mutex::new(HashMap::new()),
             delayed_header_durations: Mutex::new(HashMap::new()),
         });
 
@@ -496,11 +508,19 @@ impl MockUpstreamServer {
                 "/hls-progressive/{id}/{filename}",
                 get(serve_hls_progressive).head(serve_hls_progressive),
             )
+            .route(
+                "/hls-rate-limited/{id}/{filename}",
+                get(serve_hls_rate_limited).head(serve_hls_rate_limited),
+            )
             .route("/generic/{id}", get(serve_generic_ct))
             .route("/expired/{id}", get(serve_expired).head(serve_expired))
             .route(
                 "/progressive/{id}",
                 get(serve_progressive).head(serve_progressive),
+            )
+            .route(
+                "/rate-limited/{id}",
+                get(serve_rate_limited).head(serve_rate_limited),
             )
             .route("/delayed-headers/{id}", get(serve_delayed_headers))
             .route("/stalled-body/{id}", get(serve_stalled_body))
@@ -544,6 +564,14 @@ impl MockUpstreamServer {
     pub fn set_progressive_plan(&self, id: &str, plan: ProgressivePlan) {
         self.state
             .progressive_plans
+            .lock()
+            .expect("lock")
+            .insert(id.to_owned(), plan);
+    }
+
+    pub fn set_rate_limit_plan(&self, id: &str, plan: RateLimitPlan) {
+        self.state
+            .rate_limit_plans
             .lock()
             .expect("lock")
             .insert(id.to_owned(), plan);
@@ -705,6 +733,16 @@ async fn serve_hls_progressive(
     serve_progressive(State(state), Path(key), method, headers).await
 }
 
+async fn serve_hls_rate_limited(
+    State(state): State<Arc<UpstreamState>>,
+    Path((id, filename)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let key = format!("{id}/{filename}");
+    serve_rate_limited(State(state), Path(key), method, headers).await
+}
+
 fn serve_virtual_bytes(
     total: u64,
     method: Method,
@@ -850,6 +888,63 @@ async fn serve_progressive(
                 builder.body(Body::empty()).expect("503 head response")
             } else {
                 builder.body(Body::from(body)).expect("503 body response")
+            }
+        }
+    }
+}
+
+async fn serve_rate_limited(
+    State(state): State<Arc<UpstreamState>>,
+    Path(id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if !inspect_incoming_headers(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "missing upstream secret").into_response();
+    }
+    let next_action = {
+        let mut plans = state.rate_limit_plans.lock().expect("lock");
+        let Some(plan) = plans.get_mut(&id) else {
+            return (StatusCode::NOT_FOUND, "unknown rate-limit plan").into_response();
+        };
+        if plan.remaining_429 > 0 {
+            plan.remaining_429 -= 1;
+            Err((plan.retry_after.clone(), plan.error_body_min_len))
+        } else {
+            Ok((plan.virtual_size, plan.content_type))
+        }
+    };
+    match next_action {
+        Ok((virtual_size, content_type)) => {
+            serve_virtual_bytes(virtual_size, method, &headers, content_type)
+        }
+        Err((retry_after, min_len)) => {
+            let mut body = String::from(
+                "upstream rate limited https://secret-origin.invalid/private-rate-limit-token",
+            );
+            if body.len() < min_len {
+                body.push_str(&"x".repeat(min_len - body.len()));
+            }
+            let mut builder = Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(CONTENT_TYPE, "text/plain")
+                .header(CONTENT_LENGTH, body.len().to_string())
+                .header(SET_COOKIE, "upstream_429_cookie=leak")
+                .header(SERVER, "secret-upstream-edge")
+                .header(WWW_AUTHENTICATE, "Bearer realm=\"secret-upstream\"")
+                .header(LOCATION, "https://secret-origin.invalid/rate-limit")
+                .header(
+                    HeaderName::from_static("x-upstream-internal"),
+                    "secret-edge-node",
+                )
+                .header(HeaderName::from_static("x-ratelimit-remaining"), "0");
+            if let Some(ra) = retry_after {
+                builder = builder.header(RETRY_AFTER, ra);
+            }
+            if method == Method::HEAD {
+                builder.body(Body::empty()).expect("429 head response")
+            } else {
+                builder.body(Body::from(body)).expect("429 body response")
             }
         }
     }

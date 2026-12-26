@@ -20,8 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
 use common::{
-    MOCK_HLS_PLAYLIST, MockControlServer, MockUpstreamServer, ProgressivePlan, expected_pattern,
-    make_grant, sign_ticket,
+    MOCK_HLS_PLAYLIST, MockControlServer, MockUpstreamServer, ProgressivePlan, RateLimitPlan,
+    expected_pattern, make_grant, sign_ticket,
 };
 
 const TEST_SIGNING_KEY: &[u8] = b"suyori-media-relay-hls-integration-signing-key-32b";
@@ -516,6 +516,28 @@ async fn hls_subpath_revocation_expiry_retryable_503_and_renewal() {
         RelayGrantLimits::default(),
     ));
 
+    upstream.set_rate_limit_plan(
+        "rl/seg_00000.m4s",
+        RateLimitPlan {
+            remaining_429: 1,
+            retry_after: Some("3".into()),
+            virtual_size: 4096,
+            content_type: "video/iso.segment",
+            error_body_min_len: 64,
+        },
+    );
+    control.insert_grant(make_grant(
+        "grant-hls-429",
+        "sess-hls-429",
+        RelayGrantKind::RELAY_GRANT_KIND_STREAM,
+        1,
+        upstream.url("/hls-rate-limited/rl/index.m3u8"),
+        300,
+        false,
+        loopback_policy(),
+        RelayGrantLimits::default(),
+    ));
+
     // Grant starts on /expired/index.m3u8 (returns 403) and transparently renews to /hls/renewed/index.m3u8.
     control.insert_grant(make_grant(
         "grant-hls-renew",
@@ -627,6 +649,36 @@ async fn hls_subpath_revocation_expiry_retryable_503_and_renewal() {
     assert_eq!(ready_200.headers()["content-type"], "video/iso.segment");
     assert_eq!(
         ready_200.bytes().await.expect("seg bytes").as_ref(),
+        expected_pattern(0, 4096)
+    );
+
+    // 3b. Retryable upstream 429 on HLS segment relayed as 503 + Retry-After, followed by 200 OK retry.
+    let rl_ticket = sign_ticket(
+        TEST_SIGNING_KEY,
+        "grant-hls-429",
+        "sess-hls-429",
+        TicketKind::Stream,
+        300,
+    );
+    let wait_429 = client
+        .get(relay.url(&format!("/media/streams/{rl_ticket}/seg_00000.m4s")))
+        .send()
+        .await
+        .expect("429 seg");
+    assert_eq!(wait_429.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(wait_429.headers()["retry-after"], "3");
+    assert_eq!(wait_429.headers()["cache-control"], "no-store");
+    assert!(wait_429.bytes().await.expect("empty 429").is_empty());
+
+    let rl_ready_200 = client
+        .get(relay.url(&format!("/media/streams/{rl_ticket}/seg_00000.m4s")))
+        .send()
+        .await
+        .expect("retry 429 seg");
+    assert_eq!(rl_ready_200.status(), StatusCode::OK);
+    assert_eq!(rl_ready_200.headers()["content-type"], "video/iso.segment");
+    assert_eq!(
+        rl_ready_200.bytes().await.expect("rl seg bytes").as_ref(),
         expected_pattern(0, 4096)
     );
 

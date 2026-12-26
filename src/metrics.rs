@@ -27,7 +27,7 @@ pub enum RequestOutcome {
     Rejected,
     /// Rejected or aborted due to session/grant revocation or expiry.
     Revoked,
-    /// Upstream returned a retryable wait status (such as `503 Service Unavailable`).
+    /// Upstream returned a retryable wait status (such as `429` or `503`).
     Retryable,
     /// Failed due to upstream error, policy block, or unavailable control plane.
     Error,
@@ -57,7 +57,7 @@ pub struct UpstreamErrorLabels {
 /// Labels identifying a retryable upstream wait status.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct UpstreamRetryableLabels {
-    /// HTTP status code (such as `"503"`).
+    /// HTTP status code (such as `"429"` or `"503"`).
     pub status: &'static str,
 }
 
@@ -91,7 +91,7 @@ pub struct MetricsRegistry {
     pub concurrency_rejections: Counter,
     /// Upstream fetch and streaming failures by sanitized reason.
     pub upstream_errors: Family<UpstreamErrorLabels, Counter>,
-    /// Retryable upstream wait responses (such as `503`) relayed to clients.
+    /// Retryable upstream wait responses (such as `429` or `503`) relayed to clients.
     pub upstream_retryable_responses: Family<UpstreamRetryableLabels, Counter>,
     /// Requests blocked by destination/redirect/TLS policy.
     pub policy_blocks: Counter,
@@ -241,7 +241,7 @@ impl MetricsRegistry {
             .inc();
     }
 
-    /// Record a retryable upstream wait response (such as `"503"`).
+    /// Record a retryable upstream wait response (such as `"429"` or `"503"`).
     pub fn record_upstream_retryable(&self, status: &'static str) {
         self.upstream_retryable_responses
             .get_or_create(&UpstreamRetryableLabels { status })
