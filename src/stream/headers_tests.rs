@@ -189,4 +189,188 @@ mod unit {
         );
         assert_eq!(out_direct[CONTENT_LENGTH], "42");
     }
+
+    fn test_subtitle_grant(supports_byte_range: bool) -> ValidatedGrant {
+        ValidatedGrant {
+            grant_id: "g-sub".into(),
+            session_id: "s-sub".into(),
+            kind: TicketKind::Asset,
+            revision: 1,
+            upstream_url: Url::parse("https://origin.example/subtitles/en.vtt").expect("url"),
+            upstream_headers: HeaderMap::new(),
+            content_type: Some(HeaderValue::from_static("text/vtt; charset=utf-8")),
+            content_length: None,
+            supports_byte_range,
+            expires_at: OffsetDateTime::now_utc() + time::Duration::seconds(60),
+            renewable: false,
+            limits: GrantLimits {
+                max_concurrent_streams: 4,
+                max_response_bytes: None,
+                max_bytes_per_second: None,
+            },
+            destination_policy: DestinationPolicy {
+                allow_private_networks: false,
+                max_redirects: 0,
+                allow_cross_host_redirects: false,
+                require_tls: true,
+                upstream_timeout: None,
+            },
+        }
+    }
+
+    #[test]
+    fn extract_safe_client_headers_forwards_valid_progressive_subtitle_header() {
+        for raw in ["1", " 1 ", "   1   "] {
+            for supports_byte_range in [false, true] {
+                let mut client = HeaderMap::new();
+                client.insert(
+                    SUBTITLE_PROGRESSIVE_HEADER,
+                    HeaderValue::from_str(raw).expect("header value"),
+                );
+                let out = extract_safe_client_headers(&client, supports_byte_range);
+                assert_eq!(
+                    out.get(&SUBTITLE_PROGRESSIVE_HEADER),
+                    Some(&HeaderValue::from_static("1")),
+                    "input `{raw}` with supports_byte_range={supports_byte_range} must forward canonically"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extract_safe_client_headers_drops_invalid_progressive_subtitle_header() {
+        assert!(
+            HeaderValue::from_str("1\r\nEvil: x").is_err(),
+            "CRLF injection must be rejected as an invalid header value"
+        );
+        for bad in ["", "   ", "0", "2", "01", "true", "1, 1", "1; evil=x"] {
+            let mut client = HeaderMap::new();
+            client.insert(
+                SUBTITLE_PROGRESSIVE_HEADER,
+                HeaderValue::from_str(bad).expect("header value"),
+            );
+            let out = extract_safe_client_headers(&client, false);
+            assert!(
+                out.get(&SUBTITLE_PROGRESSIVE_HEADER).is_none(),
+                "invalid progressive value `{bad}` must be dropped"
+            );
+        }
+
+        for raw_bytes in [b"\t1".as_slice(), b"1\t".as_slice(), b"\xff\xfe".as_slice()] {
+            let mut client = HeaderMap::new();
+            client.insert(
+                SUBTITLE_PROGRESSIVE_HEADER,
+                HeaderValue::from_bytes(raw_bytes).expect("raw header value"),
+            );
+            let out = extract_safe_client_headers(&client, true);
+            assert!(
+                out.get(&SUBTITLE_PROGRESSIVE_HEADER).is_none(),
+                "control-bearing or non-UTF-8 progressive value `{raw_bytes:?}` must be dropped"
+            );
+        }
+    }
+
+    #[test]
+    fn populate_response_headers_forwards_canonical_subtitle_complete_header() {
+        let grant = test_subtitle_grant(false);
+        for (raw, expected) in [
+            ("true", "true"),
+            ("TRUE", "true"),
+            (" True ", "true"),
+            ("false", "false"),
+            ("FALSE", "false"),
+            (" False ", "false"),
+        ] {
+            let mut upstream = HeaderMap::new();
+            upstream.insert(
+                SUBTITLE_COMPLETE_HEADER,
+                HeaderValue::from_str(raw).expect("header value"),
+            );
+            let mut out = HeaderMap::new();
+            populate_response_headers(
+                &mut out,
+                &upstream,
+                &grant,
+                StatusCode::OK,
+                &Method::GET,
+                Some("https://app.example"),
+                ResponseResourceKind::Direct,
+            );
+            assert_eq!(
+                out.get(&SUBTITLE_COMPLETE_HEADER),
+                Some(&HeaderValue::from_static(expected)),
+                "upstream value `{raw}` must normalize to `{expected}`"
+            );
+            assert_eq!(
+                out[ACCESS_CONTROL_EXPOSE_HEADERS],
+                "Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag, X-Suyori-Subtitle-Complete"
+            );
+        }
+    }
+
+    #[test]
+    fn populate_response_headers_drops_invalid_subtitle_complete_header() {
+        let grant = test_subtitle_grant(false);
+        for bad in ["", "   ", "yes", "no", "1", "0", "true, false", "true; x=1"] {
+            let mut upstream = HeaderMap::new();
+            upstream.insert(
+                SUBTITLE_COMPLETE_HEADER,
+                HeaderValue::from_str(bad).expect("header value"),
+            );
+            let mut out = HeaderMap::new();
+            populate_response_headers(
+                &mut out,
+                &upstream,
+                &grant,
+                StatusCode::OK,
+                &Method::GET,
+                None,
+                ResponseResourceKind::Direct,
+            );
+            assert!(
+                out.get(&SUBTITLE_COMPLETE_HEADER).is_none(),
+                "invalid subtitle-complete value `{bad}` must be dropped"
+            );
+        }
+
+        for raw_bytes in [
+            b"\ttrue".as_slice(),
+            b"false\t".as_slice(),
+            b"\xff\xfe".as_slice(),
+        ] {
+            let mut upstream = HeaderMap::new();
+            upstream.insert(
+                SUBTITLE_COMPLETE_HEADER,
+                HeaderValue::from_bytes(raw_bytes).expect("raw header value"),
+            );
+            let mut out = HeaderMap::new();
+            populate_response_headers(
+                &mut out,
+                &upstream,
+                &grant,
+                StatusCode::OK,
+                &Method::GET,
+                None,
+                ResponseResourceKind::Direct,
+            );
+            assert!(
+                out.get(&SUBTITLE_COMPLETE_HEADER).is_none(),
+                "control-bearing or non-UTF-8 subtitle-complete value `{raw_bytes:?}` must be dropped"
+            );
+        }
+    }
+
+    #[test]
+    fn cors_preflight_allows_progressive_and_exposes_complete_subtitle_headers() {
+        let resp = cors_preflight_response("https://app.example");
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            resp.headers()[ACCESS_CONTROL_ALLOW_HEADERS],
+            "Range, If-Range, X-Suyori-Subtitle-Progressive"
+        );
+        assert_eq!(
+            resp.headers()[ACCESS_CONTROL_EXPOSE_HEADERS],
+            "Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag, X-Suyori-Subtitle-Complete"
+        );
+    }
 }

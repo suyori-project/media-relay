@@ -14,13 +14,16 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use crate::policy::ValidatedGrant;
 
 const EXPOSE_HEADERS_VALUE: &str =
-    "Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag";
+    "Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag, X-Suyori-Subtitle-Complete";
 const RETRYABLE_EXPOSE_HEADERS_VALUE: &str = "Retry-After";
 const DEFAULT_RETRY_AFTER_VALUE: &str = "1";
 /// Maximum `Retry-After` delay (in seconds) relayed from upstream `503` responses,
 /// aligned with Core's progressive transform grant timeout.
 const MAX_RETRY_AFTER_SECS: u64 = 30;
 const CORP_HEADER: HeaderName = HeaderName::from_static("cross-origin-resource-policy");
+const SUBTITLE_PROGRESSIVE_HEADER: HeaderName =
+    HeaderName::from_static("x-suyori-subtitle-progressive");
+const SUBTITLE_COMPLETE_HEADER: HeaderName = HeaderName::from_static("x-suyori-subtitle-complete");
 const HLS_PLAYLIST_CONTENT_TYPE: &str = "application/vnd.apple.mpegurl";
 
 /// Resource classification controlling `Content-Type` and `Content-Length` fallback fidelity.
@@ -57,6 +60,13 @@ pub(crate) fn extract_safe_client_headers(
         {
             out.insert(name, val.clone());
         }
+    }
+    if let Some(progressive) = client_headers.get(&SUBTITLE_PROGRESSIVE_HEADER)
+        && let Ok(raw) = progressive.to_str()
+        && !raw.chars().any(char::is_control)
+        && raw.trim() == "1"
+    {
+        out.insert(SUBTITLE_PROGRESSIVE_HEADER, HeaderValue::from_static("1"));
     }
     out
 }
@@ -112,6 +122,18 @@ pub(crate) fn populate_response_headers(
             && is_safe_validator_header(val)
         {
             target.insert(name, val.clone());
+        }
+    }
+
+    if let Some(complete) = upstream.get(&SUBTITLE_COMPLETE_HEADER)
+        && let Ok(raw) = complete.to_str()
+        && !raw.chars().any(char::is_control)
+    {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("true") {
+            target.insert(SUBTITLE_COMPLETE_HEADER, HeaderValue::from_static("true"));
+        } else if trimmed.eq_ignore_ascii_case("false") {
+            target.insert(SUBTITLE_COMPLETE_HEADER, HeaderValue::from_static("false"));
         }
     }
 
@@ -216,7 +238,7 @@ pub(crate) fn cors_preflight_response(origin: &str) -> Response {
     );
     headers.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Range, If-Range"),
+        HeaderValue::from_static("Range, If-Range, X-Suyori-Subtitle-Progressive"),
     );
     headers.insert(
         ACCESS_CONTROL_EXPOSE_HEADERS,

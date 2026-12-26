@@ -381,7 +381,7 @@ async fn multi_container_relay_end_to_end_verification() {
     assert!(full_stream.headers().get("server").is_none());
     assert_eq!(
         full_stream.headers()["access-control-expose-headers"],
-        "Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag"
+        "Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag, X-Suyori-Subtitle-Complete"
     );
 
     let mut total_read = 0u64;
