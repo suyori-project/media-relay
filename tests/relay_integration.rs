@@ -177,7 +177,7 @@ async fn range_streaming_zero_core_rpcs_on_cache_hit_and_ticket_isolation() {
     assert_eq!(head.headers()["accept-ranges"], "bytes");
     assert_eq!(
         head.headers()["access-control-expose-headers"],
-        "Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag"
+        "Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag, X-Suyori-Subtitle-Complete"
     );
     assert_eq!(
         head.headers()["cache-control"],
