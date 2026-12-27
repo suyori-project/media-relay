@@ -238,7 +238,7 @@ pub(crate) fn cors_preflight_response(origin: &str) -> Response {
     );
     headers.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Range, If-Range, X-Suyori-Subtitle-Progressive"),
+        HeaderValue::from_static("Range, If-Range, If-None-Match, X-Suyori-Subtitle-Progressive"),
     );
     headers.insert(
         ACCESS_CONTROL_EXPOSE_HEADERS,
