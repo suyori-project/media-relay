@@ -9,7 +9,7 @@ Stateless, provider-agnostic HTTP media streaming relay for [Suyori](https://git
 | Route | Methods | Purpose |
 |---|---|---|
 | `/media/streams/{ticket}` | `GET`, `HEAD` | Primary or transformed media streams with byte-range seeking |
-| `/media/streams/{ticket}/{filename}` | `GET`, `HEAD` | Prefix-scoped HLS playlist and sibling segment delivery (`.m3u8`, `init.mp4`, `seg_<5..10 digits>.m4s`/`.ts`) |
+| `/media/streams/{ticket}/{filename}` | `GET`, `HEAD` | Prefix-scoped HLS playlist and sibling segment delivery (`.m3u8`, `video.m3u8`, `audio_<0..15>.m3u8`, `init[_v\|_a<0..15>].mp4`, `seg_[v_\|a<0..15>_]<5..10 digits>.m4s`, `seg_<5..10 digits>.ts`) |
 | `/media/assets/{ticket}` | `GET`, `HEAD` | Auxiliary playback assets (subtitles, embedded fonts, chapters, trickplay) |
 | `/healthz` | `GET` | Process liveness probe |
 | `/readyz` | `GET` | Readiness probe (reflects `WatchRevocations` freshness in fail-closed mode) |

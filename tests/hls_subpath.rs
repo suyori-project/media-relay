@@ -228,10 +228,49 @@ async fn hls_playlist_and_sibling_segments_get_head_range_and_zero_extra_rpcs() 
         MOCK_HLS_PLAYLIST
     );
 
-    // 2. Sibling segments GET + HEAD (init.mp4, seg_00000.m4s, seg_00001.ts)
+    // 2. Sibling segments GET + HEAD (init.mp4, seg_00000.m4s, seg_00001.ts,
+    //    plus multi-audio demuxed variant playlists, init segments, and media segments)
+    for pl_name in ["video.m3u8", "audio_0.m3u8", "audio_15.m3u8"] {
+        let head = client
+            .head(relay.url(&format!("/media/streams/{ticket}/{pl_name}")))
+            .send()
+            .await
+            .expect("variant pl head");
+        assert_eq!(head.status(), StatusCode::OK, "HEAD {pl_name}");
+        assert_eq!(
+            head.headers()["content-type"],
+            "application/vnd.apple.mpegurl",
+            "HEAD {pl_name}"
+        );
+        assert!(head.bytes().await.expect("head empty").is_empty());
+
+        let get = client
+            .get(relay.url(&format!("/media/streams/{ticket}/{pl_name}")))
+            .send()
+            .await
+            .expect("variant pl get");
+        assert_eq!(get.status(), StatusCode::OK, "GET {pl_name}");
+        assert_eq!(
+            get.headers()["content-type"],
+            "application/vnd.apple.mpegurl",
+            "GET {pl_name}"
+        );
+        assert_eq!(
+            get.text().await.expect("variant pl body"),
+            MOCK_HLS_PLAYLIST,
+            "GET {pl_name}"
+        );
+    }
+
     for (name, expected_ct, expected_len) in [
         ("init.mp4", "video/mp4", 768usize),
+        ("init_v.mp4", "video/mp4", 768usize),
+        ("init_a0.mp4", "audio/mp4", 512usize),
+        ("init_a15.mp4", "audio/mp4", 512usize),
         ("seg_00000.m4s", "video/iso.segment", 4096usize),
+        ("seg_v_00000.m4s", "video/iso.segment", 4096usize),
+        ("seg_a0_00000.m4s", "audio/iso.segment", 1024usize),
+        ("seg_a15_0123456789.m4s", "audio/iso.segment", 1024usize),
         ("seg_00001.ts", "video/mp2t", 2048usize),
     ] {
         let head = client
@@ -293,22 +332,35 @@ async fn hls_playlist_and_sibling_segments_get_head_range_and_zero_extra_rpcs() 
         TicketKind::Stream,
         300,
     );
-    let fb_pl = client
-        .get(relay.url(&format!("/media/streams/{fb_ticket}/index.m3u8")))
-        .send()
-        .await
-        .expect("fb playlist");
-    assert_eq!(fb_pl.status(), StatusCode::OK);
-    assert_eq!(
-        fb_pl.headers()["content-type"],
-        "application/vnd.apple.mpegurl"
-    );
-    assert!(fb_pl.headers().get("content-length").is_none());
-    assert_eq!(fb_pl.text().await.expect("fb pl text"), MOCK_HLS_PLAYLIST);
+    for pl_name in ["index.m3u8", "video.m3u8", "audio_0.m3u8", "audio_15.m3u8"] {
+        let fb_pl = client
+            .get(relay.url(&format!("/media/streams/{fb_ticket}/{pl_name}")))
+            .send()
+            .await
+            .expect("fb playlist");
+        assert_eq!(fb_pl.status(), StatusCode::OK, "fallback {pl_name}");
+        assert_eq!(
+            fb_pl.headers()["content-type"],
+            "application/vnd.apple.mpegurl",
+            "fallback {pl_name}"
+        );
+        assert!(fb_pl.headers().get("content-length").is_none());
+        assert_eq!(
+            fb_pl.text().await.expect("fb pl text"),
+            MOCK_HLS_PLAYLIST,
+            "fallback {pl_name}"
+        );
+    }
 
     for (name, expected_ct, expected_len) in [
         ("init.mp4", "video/mp4", 768usize),
+        ("init_v.mp4", "video/mp4", 768usize),
+        ("init_a0.mp4", "audio/mp4", 512usize),
+        ("init_a15.mp4", "audio/mp4", 512usize),
         ("seg_00000.m4s", "video/iso.segment", 4096usize),
+        ("seg_v_00000.m4s", "video/iso.segment", 4096usize),
+        ("seg_a0_00000.m4s", "audio/iso.segment", 1024usize),
+        ("seg_a15_0123456789.m4s", "audio/iso.segment", 1024usize),
         ("seg_00001.ts", "video/mp2t", 2048usize),
     ] {
         let resp = client
@@ -408,8 +460,15 @@ async fn hls_subpath_traversal_injection_non_hls_gate_and_direct_regression() {
         format!("/media/streams/{hls_ticket}/foo%2fbar"),
         format!("/media/streams/{hls_ticket}/init%2emp4"),
         format!("/media/streams/{hls_ticket}/other.mp4"),
+        format!("/media/streams/{hls_ticket}/init_a16.mp4"),
+        format!("/media/streams/{hls_ticket}/init_a00.mp4"),
         format!("/media/streams/{hls_ticket}/seg_1.m4s"),
+        format!("/media/streams/{hls_ticket}/seg_v_1234.m4s"),
+        format!("/media/streams/{hls_ticket}/seg_a16_00000.m4s"),
+        format!("/media/streams/{hls_ticket}/seg_a00_00000.m4s"),
+        format!("/media/streams/{hls_ticket}/seg_a0_00000.ts"),
         format!("/media/streams/{hls_ticket}/index.m3u8?x=1"),
+        format!("/media/streams/{hls_ticket}/video.m3u8?x=1"),
         format!("/media/streams/{hls_ticket}/{oversized}"),
     ] {
         let status = raw_http_status(relay.addr, &bad_target).await;
@@ -435,13 +494,20 @@ async fn hls_subpath_traversal_injection_non_hls_gate_and_direct_regression() {
     assert_eq!(asset_wrong.status(), StatusCode::FORBIDDEN);
     assert_eq!(control.resolve_calls.load(Ordering::Acquire), 0);
 
-    // Mismatched `.m3u8` basename rejected with 400 after resolving HLS grant.
-    let wrong_pl = client
-        .get(relay.url(&format!("/media/streams/{hls_ticket}/other.m3u8")))
-        .send()
-        .await
-        .expect("other.m3u8");
-    assert_eq!(wrong_pl.status(), StatusCode::BAD_REQUEST);
+    // Mismatched or invalid `.m3u8` basenames rejected with 400 after resolving HLS grant.
+    for bad_pl in [
+        "other.m3u8",
+        "audio_16.m3u8",
+        "audio_00.m3u8",
+        "audio_01.m3u8",
+    ] {
+        let wrong_pl = client
+            .get(relay.url(&format!("/media/streams/{hls_ticket}/{bad_pl}")))
+            .send()
+            .await
+            .expect("bad playlist");
+        assert_eq!(wrong_pl.status(), StatusCode::BAD_REQUEST, "for {bad_pl}");
+    }
     assert_eq!(control.resolve_calls.load(Ordering::Acquire), 1);
 
     // Non-HLS grant rejected on subpath route with 403 Forbidden...

@@ -667,7 +667,13 @@ async fn serve_hls(
         };
     }
     match filename.as_str() {
-        "init.mp4" => serve_virtual_bytes(768, method, &headers, "video/mp4"),
+        "init.mp4" | "init_v.mp4" => serve_virtual_bytes(768, method, &headers, "video/mp4"),
+        name if name.starts_with("init_a") && name.ends_with(".mp4") => {
+            serve_virtual_bytes(512, method, &headers, "audio/mp4")
+        }
+        name if name.starts_with("seg_a") && name.ends_with(".m4s") => {
+            serve_virtual_bytes(1024, method, &headers, "audio/iso.segment")
+        }
         name if name.ends_with(".m4s") => {
             serve_virtual_bytes(4096, method, &headers, "video/iso.segment")
         }
@@ -704,7 +710,15 @@ async fn serve_hls_fallback(
         };
     }
     match filename.as_str() {
-        "init.mp4" => serve_virtual_bytes(768, method, &headers, "application/octet-stream"),
+        "init.mp4" | "init_v.mp4" => {
+            serve_virtual_bytes(768, method, &headers, "application/octet-stream")
+        }
+        name if name.starts_with("init_a") && name.ends_with(".mp4") => {
+            serve_virtual_bytes(512, method, &headers, "application/octet-stream")
+        }
+        name if name.starts_with("seg_a") && name.ends_with(".m4s") => {
+            serve_virtual_bytes(1024, method, &headers, "application/octet-stream")
+        }
         name if name.ends_with(".m4s") => {
             serve_virtual_bytes(4096, method, &headers, "application/octet-stream")
         }

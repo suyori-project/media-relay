@@ -11,16 +11,23 @@ use crate::ticket::TicketKind;
 pub(crate) const MAX_HLS_FILENAME_LEN: usize = 64;
 const MIN_HLS_SEGMENT_DIGITS: usize = 5;
 const MAX_HLS_SEGMENT_DIGITS: usize = 10;
+const MAX_HLS_AUDIO_TRACK_INDEX: u8 = 15;
 
 /// Validated HLS subpath classification determining per-resource header fidelity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HlsSubpathKind {
-    /// Playlist matching the grant's `.m3u8` basename.
+    /// Playlist matching the grant's `.m3u8` basename or a demuxed multi-audio variant
+    /// (`video.m3u8`, `audio_<0..=15>.m3u8`).
     Playlist,
-    /// CMAF/fMP4 initialization segment (`init.mp4`).
+    /// CMAF/fMP4 video or muxed initialization segment (`init.mp4`, `init_v.mp4`).
     InitSegment,
-    /// CMAF/fMP4 media segment (`seg_<5..10 digits>.m4s`).
+    /// CMAF/fMP4 demuxed audio initialization segment (`init_a<0..=15>.mp4`).
+    AudioInitSegment,
+    /// CMAF/fMP4 video or muxed media segment (`seg_<5..10 digits>.m4s`,
+    /// `seg_v_<5..10 digits>.m4s`).
     MediaSegmentM4s,
+    /// CMAF/fMP4 demuxed audio media segment (`seg_a<0..=15>_<5..10 digits>.m4s`).
+    AudioSegmentM4s,
     /// MPEG-TS media segment (`seg_<5..10 digits>.ts`).
     MediaSegmentTs,
 }
@@ -31,7 +38,9 @@ impl HlsSubpathKind {
         match self {
             Self::Playlist => ResponseResourceKind::HlsPlaylist,
             Self::InitSegment => ResponseResourceKind::HlsSegment("video/mp4"),
+            Self::AudioInitSegment => ResponseResourceKind::HlsSegment("audio/mp4"),
             Self::MediaSegmentM4s => ResponseResourceKind::HlsSegment("video/iso.segment"),
+            Self::AudioSegmentM4s => ResponseResourceKind::HlsSegment("audio/iso.segment"),
             Self::MediaSegmentTs => ResponseResourceKind::HlsSegment("video/mp2t"),
         }
     }
@@ -50,19 +59,44 @@ pub(crate) struct ResolvedHlsTarget {
 ///
 /// Rejects oversized names, traversal sequences, separators, percent-encoding,
 /// query/fragment delimiters, whitespace, control chars, and any filename outside
-/// the strict HLS allowlist (`*.m3u8`, `init.mp4`, `seg_<5..10 digits>.(m4s|ts)`).
+/// the strict HLS allowlist (`*.m3u8`, `init.mp4`, `init_v.mp4`, `init_a<0..=15>.mp4`,
+/// `seg_<5..10 digits>.(m4s|ts)`, `seg_v_<5..10 digits>.m4s`,
+/// `seg_a<0..=15>_<5..10 digits>.m4s`).
 pub(crate) fn validate_hls_filename(filename: &str) -> Result<HlsSubpathKind, RelayHttpError> {
     if !is_safe_flat_filename(filename) {
         return Err(RelayHttpError::BadRequest);
     }
-    if filename == "init.mp4" {
+    if filename == "init.mp4" || filename == "init_v.mp4" {
         return Ok(HlsSubpathKind::InitSegment);
     }
+    if let Some(audio_idx) = filename
+        .strip_prefix("init_a")
+        .and_then(|rest| rest.strip_suffix(".mp4"))
+    {
+        return if is_valid_audio_track_index(audio_idx) {
+            Ok(HlsSubpathKind::AudioInitSegment)
+        } else {
+            Err(RelayHttpError::BadRequest)
+        };
+    }
     if let Some(rest) = filename.strip_prefix("seg_") {
-        if let Some(digits) = rest.strip_suffix(".m4s")
-            && is_valid_segment_digits(digits)
-        {
-            return Ok(HlsSubpathKind::MediaSegmentM4s);
+        if let Some(m4s_body) = rest.strip_suffix(".m4s") {
+            if is_valid_segment_digits(m4s_body) {
+                return Ok(HlsSubpathKind::MediaSegmentM4s);
+            }
+            if let Some(digits) = m4s_body.strip_prefix("v_")
+                && is_valid_segment_digits(digits)
+            {
+                return Ok(HlsSubpathKind::MediaSegmentM4s);
+            }
+            if let Some(audio_rest) = m4s_body.strip_prefix('a')
+                && let Some((audio_idx, digits)) = audio_rest.split_once('_')
+                && is_valid_audio_track_index(audio_idx)
+                && is_valid_segment_digits(digits)
+            {
+                return Ok(HlsSubpathKind::AudioSegmentM4s);
+            }
+            return Err(RelayHttpError::BadRequest);
         }
         if let Some(digits) = rest.strip_suffix(".ts")
             && is_valid_segment_digits(digits)
@@ -94,7 +128,10 @@ pub(crate) fn resolve_hls_subpath(
         return Err(RelayHttpError::Forbidden);
     }
 
-    if kind == HlsSubpathKind::Playlist && filename != grant_basename {
+    if kind == HlsSubpathKind::Playlist
+        && filename != grant_basename
+        && !is_multi_audio_variant_playlist(filename)
+    {
         return Err(RelayHttpError::BadRequest);
     }
 
@@ -135,6 +172,27 @@ fn is_safe_flat_filename(name: &str) -> bool {
 fn is_valid_segment_digits(digits: &str) -> bool {
     (MIN_HLS_SEGMENT_DIGITS..=MAX_HLS_SEGMENT_DIGITS).contains(&digits.len())
         && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_audio_track_index(raw: &str) -> bool {
+    if raw.is_empty() || (raw.len() > 1 && raw.starts_with('0')) {
+        return false;
+    }
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    raw.parse::<u8>()
+        .is_ok_and(|idx| idx <= MAX_HLS_AUDIO_TRACK_INDEX)
+}
+
+fn is_multi_audio_variant_playlist(filename: &str) -> bool {
+    if filename == "video.m3u8" {
+        return true;
+    }
+    filename
+        .strip_prefix("audio_")
+        .and_then(|rest| rest.strip_suffix(".m3u8"))
+        .is_some_and(is_valid_audio_track_index)
 }
 
 fn split_parent_and_basename(path: &str) -> Option<(&str, &str)> {
@@ -197,12 +255,49 @@ mod tests {
             Ok(HlsSubpathKind::InitSegment)
         );
         assert_eq!(
+            validate_hls_filename("init_v.mp4"),
+            Ok(HlsSubpathKind::InitSegment)
+        );
+        assert_eq!(
+            validate_hls_filename("video.m3u8"),
+            Ok(HlsSubpathKind::Playlist)
+        );
+        for idx in 0..=15u8 {
+            assert_eq!(
+                validate_hls_filename(&format!("audio_{idx}.m3u8")),
+                Ok(HlsSubpathKind::Playlist),
+                "expected audio_{idx}.m3u8 to be accepted"
+            );
+            assert_eq!(
+                validate_hls_filename(&format!("init_a{idx}.mp4")),
+                Ok(HlsSubpathKind::AudioInitSegment),
+                "expected init_a{idx}.mp4 to be accepted"
+            );
+            assert_eq!(
+                validate_hls_filename(&format!("seg_a{idx}_00000.m4s")),
+                Ok(HlsSubpathKind::AudioSegmentM4s),
+                "expected seg_a{idx}_00000.m4s to be accepted"
+            );
+        }
+        assert_eq!(
             validate_hls_filename("seg_00000.m4s"),
             Ok(HlsSubpathKind::MediaSegmentM4s)
         );
         assert_eq!(
             validate_hls_filename("seg_0123456789.m4s"),
             Ok(HlsSubpathKind::MediaSegmentM4s)
+        );
+        assert_eq!(
+            validate_hls_filename("seg_v_00000.m4s"),
+            Ok(HlsSubpathKind::MediaSegmentM4s)
+        );
+        assert_eq!(
+            validate_hls_filename("seg_v_0123456789.m4s"),
+            Ok(HlsSubpathKind::MediaSegmentM4s)
+        );
+        assert_eq!(
+            validate_hls_filename("seg_a15_0123456789.m4s"),
+            Ok(HlsSubpathKind::AudioSegmentM4s)
         );
         assert_eq!(
             validate_hls_filename("seg_00123.ts"),
@@ -216,18 +311,42 @@ mod tests {
             ".m3u8",
             "..",
             "../secret",
+            "../video.m3u8",
+            "../audio_0.m3u8",
             "a/b.m4s",
             "a\\b.m4s",
             "foo%2fbar",
             "init%2emp4",
             "other.mp4",
+            "init_v0.mp4",
+            "init_a.mp4",
+            "init_a_0.mp4",
+            "init_a00.mp4",
+            "init_a01.mp4",
+            "init_a16.mp4",
+            "init_a-1.mp4",
+            "init_a+1.mp4",
             "seg_1.m4s",
             "seg_0123.m4s",
             "seg_01234567890.m4s",
             "seg_0000a.m4s",
             "seg_00000.mp4",
+            "seg_v_1234.m4s",
+            "seg_v_01234567890.m4s",
+            "seg_v_00000.ts",
+            "seg_a_00000.m4s",
+            "seg_a00_00000.m4s",
+            "seg_a01_00000.m4s",
+            "seg_a16_00000.m4s",
+            "seg_a-1_00000.m4s",
+            "seg_a+1_00000.m4s",
+            "seg_a0_1234.m4s",
+            "seg_a0_01234567890.m4s",
+            "seg_a0_00000.ts",
             "index.m3u8?x=1",
+            "video.m3u8?x=1",
             "index.m3u8#frag",
+            "audio_0.m3u8#frag",
             "init.mp4 ",
             "init.mp4\n",
             "http:index.m3u8",
@@ -253,6 +372,10 @@ mod tests {
             "https://origin.example/hls/job-7/index.m3u8"
         );
         assert_eq!(playlist.kind, HlsSubpathKind::Playlist);
+        assert_eq!(
+            playlist.kind.resource_kind(),
+            ResponseResourceKind::HlsPlaylist
+        );
         let init = resolve_hls_subpath(&hls, "init.mp4").expect("init");
         assert_eq!(
             init.url.as_str(),
@@ -309,5 +432,122 @@ mod tests {
             resolve_hls_subpath(&asset, "index.m3u8"),
             Err(RelayHttpError::Forbidden)
         );
+    }
+
+    #[test]
+    fn resolve_hls_subpath_supports_multi_audio_vod_hls_and_rejects_invalid() {
+        let hls = sample_grant(
+            "https://origin.example/hls/job-24/master-1.m3u8?sig=ephemeral",
+            TicketKind::Stream,
+        );
+
+        // Grant's own basename + fixed multi-audio variant playlists.
+        for name in [
+            "master-1.m3u8",
+            "video.m3u8",
+            "audio_0.m3u8",
+            "audio_15.m3u8",
+        ] {
+            let target = resolve_hls_subpath(&hls, name).expect("valid playlist");
+            assert_eq!(
+                target.url.as_str(),
+                format!("https://origin.example/hls/job-24/{name}")
+            );
+            assert_eq!(target.kind, HlsSubpathKind::Playlist);
+            assert_eq!(
+                target.kind.resource_kind(),
+                ResponseResourceKind::HlsPlaylist
+            );
+        }
+
+        // Demuxed video and audio init segments with exact MIME types.
+        for (name, expected_kind, expected_mime) in [
+            ("init_v.mp4", HlsSubpathKind::InitSegment, "video/mp4"),
+            ("init_a0.mp4", HlsSubpathKind::AudioInitSegment, "audio/mp4"),
+            (
+                "init_a15.mp4",
+                HlsSubpathKind::AudioInitSegment,
+                "audio/mp4",
+            ),
+            (
+                "seg_v_00000.m4s",
+                HlsSubpathKind::MediaSegmentM4s,
+                "video/iso.segment",
+            ),
+            (
+                "seg_a0_00000.m4s",
+                HlsSubpathKind::AudioSegmentM4s,
+                "audio/iso.segment",
+            ),
+            (
+                "seg_a15_0123456789.m4s",
+                HlsSubpathKind::AudioSegmentM4s,
+                "audio/iso.segment",
+            ),
+        ] {
+            let target = resolve_hls_subpath(&hls, name).expect("valid multi-audio segment");
+            assert_eq!(
+                target.url.as_str(),
+                format!("https://origin.example/hls/job-24/{name}")
+            );
+            assert_eq!(target.kind, expected_kind);
+            assert_eq!(
+                target.kind.resource_kind(),
+                ResponseResourceKind::HlsSegment(expected_mime)
+            );
+        }
+
+        // Strict negative rejections under an HLS Stream grant.
+        for bad in [
+            "other.m3u8",
+            "index.m3u8",
+            "video_0.m3u8",
+            "audio_.m3u8",
+            "audio_-1.m3u8",
+            "audio_+1.m3u8",
+            "audio_00.m3u8",
+            "audio_01.m3u8",
+            "audio_16.m3u8",
+            "init_a16.mp4",
+            "init_a00.mp4",
+            "init_a01.mp4",
+            "seg_a16_00000.m4s",
+            "seg_a00_00000.m4s",
+            "seg_a01_00000.m4s",
+            "seg_v_1234.m4s",
+            "seg_a0_00000.ts",
+            "seg_v_00000.ts",
+            "video.m3u8?x=1",
+            "../video.m3u8",
+        ] {
+            assert_eq!(
+                resolve_hls_subpath(&hls, bad),
+                Err(RelayHttpError::BadRequest),
+                "expected BadRequest for `{bad}`"
+            );
+        }
+
+        // Non-HLS Stream grant and Asset grant reject all multi-audio subpaths with Forbidden.
+        let non_hls = sample_grant("https://origin.example/media/video.mkv", TicketKind::Stream);
+        let asset = sample_grant("https://origin.example/hls/index.m3u8", TicketKind::Asset);
+        for valid_name in [
+            "video.m3u8",
+            "audio_0.m3u8",
+            "init_v.mp4",
+            "init_a0.mp4",
+            "seg_v_00000.m4s",
+            "seg_a0_00000.m4s",
+        ] {
+            assert_eq!(
+                resolve_hls_subpath(&non_hls, valid_name),
+                Err(RelayHttpError::Forbidden),
+                "expected Forbidden on non-HLS grant for `{valid_name}`"
+            );
+            assert_eq!(
+                resolve_hls_subpath(&asset, valid_name),
+                Err(RelayHttpError::Forbidden),
+                "expected Forbidden on Asset grant for `{valid_name}`"
+            );
+        }
     }
 }
