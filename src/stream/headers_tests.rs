@@ -3,7 +3,7 @@ mod unit {
     use super::super::*;
     use crate::policy::{DestinationPolicy, GrantLimits};
     use crate::ticket::TicketKind;
-    use http::header::{LOCATION, SERVER, SET_COOKIE, WWW_AUTHENTICATE};
+    use http::header::{AUTHORIZATION, COOKIE, LOCATION, SERVER, SET_COOKIE, WWW_AUTHENTICATE};
     use time::OffsetDateTime;
     use url::Url;
 
@@ -361,12 +361,118 @@ mod unit {
     }
 
     #[test]
+    fn extract_safe_client_headers_forwards_if_none_match_with_progressive_subtitle_header() {
+        for etag in [r#"W/"sub-rev-3""#, r#""etag-abc123""#] {
+            for supports_byte_range in [false, true] {
+                let mut client = HeaderMap::new();
+                client.insert(IF_NONE_MATCH, HeaderValue::from_str(etag).expect("etag"));
+                client.insert(SUBTITLE_PROGRESSIVE_HEADER, HeaderValue::from_static("1"));
+                client.insert(COOKIE, HeaderValue::from_static("session=secret"));
+                client.insert(
+                    AUTHORIZATION,
+                    HeaderValue::from_static("Bearer super-secret"),
+                );
+
+                let out = extract_safe_client_headers(&client, supports_byte_range);
+                assert_eq!(
+                    out.get(IF_NONE_MATCH),
+                    Some(&HeaderValue::from_str(etag).expect("etag"))
+                );
+                assert_eq!(
+                    out.get(&SUBTITLE_PROGRESSIVE_HEADER),
+                    Some(&HeaderValue::from_static("1"))
+                );
+                assert!(out.get(COOKIE).is_none());
+                assert!(out.get(AUTHORIZATION).is_none());
+            }
+        }
+
+        let oversized = format!(r#""{}""#, "a".repeat(255));
+        for bad in [
+            HeaderValue::from_static(""),
+            HeaderValue::from_str(&oversized).expect("oversized etag"),
+            HeaderValue::from_bytes(b"\t\"v1\"").expect("control etag"),
+            HeaderValue::from_bytes(b"\xff\xfe").expect("non-utf8 etag"),
+        ] {
+            let mut client = HeaderMap::new();
+            client.insert(IF_NONE_MATCH, bad);
+            let out = extract_safe_client_headers(&client, true);
+            assert!(out.get(IF_NONE_MATCH).is_none());
+        }
+    }
+
+    #[test]
+    fn populate_response_headers_not_modified_preserves_etag_and_subtitle_complete() {
+        let mut grant = test_subtitle_grant(false);
+        grant.content_length = Some(1024);
+
+        for (raw_complete, expected_complete) in [
+            ("false", "false"),
+            (" FALSE ", "false"),
+            ("true", "true"),
+            (" TRUE ", "true"),
+        ] {
+            let mut upstream = HeaderMap::new();
+            upstream.insert(ETAG, HeaderValue::from_static(r#"W/"sub-rev-3""#));
+            upstream.insert(
+                SUBTITLE_COMPLETE_HEADER,
+                HeaderValue::from_str(raw_complete).expect("header value"),
+            );
+            upstream.insert(SET_COOKIE, HeaderValue::from_static("leak=secret"));
+            upstream.insert(SERVER, HeaderValue::from_static("internal-node"));
+
+            let mut out = HeaderMap::new();
+            populate_response_headers(
+                &mut out,
+                &upstream,
+                &grant,
+                StatusCode::NOT_MODIFIED,
+                &Method::GET,
+                Some("https://app.example"),
+                ResponseResourceKind::Direct,
+            );
+
+            assert_eq!(out[ETAG], r#"W/"sub-rev-3""#);
+            assert_eq!(out[&SUBTITLE_COMPLETE_HEADER], expected_complete);
+            assert_eq!(
+                out[ACCESS_CONTROL_EXPOSE_HEADERS],
+                "Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag, X-Suyori-Subtitle-Complete"
+            );
+            assert_eq!(out[ACCESS_CONTROL_ALLOW_ORIGIN], "https://app.example");
+            assert_eq!(out[VARY], "Origin");
+            assert_eq!(out[CORP_HEADER], "cross-origin");
+            assert!(out.get(CONTENT_LENGTH).is_none());
+            assert!(out.get(SET_COOKIE).is_none());
+            assert!(out.get(SERVER).is_none());
+        }
+
+        let mut upstream_unsafe_etag = HeaderMap::new();
+        upstream_unsafe_etag.insert(
+            ETAG,
+            HeaderValue::from_bytes(b"\t\"bad\"").expect("control etag"),
+        );
+        upstream_unsafe_etag.insert(SUBTITLE_COMPLETE_HEADER, HeaderValue::from_static("false"));
+        let mut out_unsafe = HeaderMap::new();
+        populate_response_headers(
+            &mut out_unsafe,
+            &upstream_unsafe_etag,
+            &grant,
+            StatusCode::NOT_MODIFIED,
+            &Method::GET,
+            None,
+            ResponseResourceKind::Direct,
+        );
+        assert!(out_unsafe.get(ETAG).is_none());
+        assert_eq!(out_unsafe[&SUBTITLE_COMPLETE_HEADER], "false");
+    }
+
+    #[test]
     fn cors_preflight_allows_progressive_and_exposes_complete_subtitle_headers() {
         let resp = cors_preflight_response("https://app.example");
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         assert_eq!(
             resp.headers()[ACCESS_CONTROL_ALLOW_HEADERS],
-            "Range, If-Range, X-Suyori-Subtitle-Progressive"
+            "Range, If-Range, If-None-Match, X-Suyori-Subtitle-Progressive"
         );
         assert_eq!(
             resp.headers()[ACCESS_CONTROL_EXPOSE_HEADERS],
