@@ -163,6 +163,32 @@ mod unit {
         assert_eq!(out[CONTENT_TYPE], "video/iso.segment");
         assert_eq!(out[CONTENT_LENGTH], "4096");
 
+        let mut out_audio_init = HeaderMap::new();
+        populate_response_headers(
+            &mut out_audio_init,
+            &up_generic,
+            &grant,
+            StatusCode::OK,
+            &Method::GET,
+            None,
+            ResponseResourceKind::HlsSegment("audio/mp4"),
+        );
+        assert_eq!(out_audio_init[CONTENT_TYPE], "audio/mp4");
+        assert_eq!(out_audio_init[CONTENT_LENGTH], "4096");
+
+        let mut out_audio_seg = HeaderMap::new();
+        populate_response_headers(
+            &mut out_audio_seg,
+            &HeaderMap::new(),
+            &grant,
+            StatusCode::OK,
+            &Method::GET,
+            None,
+            ResponseResourceKind::HlsSegment("audio/iso.segment"),
+        );
+        assert_eq!(out_audio_seg[CONTENT_TYPE], "audio/iso.segment");
+        assert!(out_audio_seg.get(CONTENT_LENGTH).is_none());
+
         let mut out_pl = HeaderMap::new();
         populate_response_headers(
             &mut out_pl,
